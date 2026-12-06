@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en" data-type="software" data-radius="soft" data-buttons="tonal" data-motion>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="color-scheme" content="dark light">
+<meta name="page-type" content="software">
+<meta name="site-kind" content="software">
+<meta name="theme-color" id="theme-color" content="#161c1a">
+<meta name="description" content="Type Python and watch its variables, frames and objects update live as you type, on desktop and mobile.">
+<title>OPTMentor — Python Live Preview</title>
+<link rel="icon" type="image/svg+xml" href="./favicon.svg">
+<link rel="manifest" href="./manifest.webmanifest">
+<script>
+  (function () {
+    let prefs = null;
+    try {
+      const rawV3 = localStorage.getItem("optmentor_prefs_v3");
+      if (rawV3) {
+        prefs = JSON.parse(rawV3);
+      } else {
+        const rawV2 = localStorage.getItem("optmentor_prefs_v2");
+        if (rawV2) {
+          const parsedV2 = JSON.parse(rawV2);
+          if (parsedV2 && typeof parsedV2 === "object") {
+            prefs = {
+              themeMode: parsedV2.themeMode,
+              colorTheme: parsedV2.colorTheme,
+              customTheme: parsedV2.customTheme,
+              customAccent: parsedV2.customAccent,
+              syntaxTheme: parsedV2.syntaxTheme,
+              radius: parsedV2.radius,
+              uiFont: parsedV2.uiFont,
+              uiScale: parsedV2.uiScale,
+            };
+          }
+        }
+      }
+    } catch {
+      prefs = null;
+    }
+
+    let themeMode = "system";
+    if (prefs && (prefs.themeMode === "light" || prefs.themeMode === "dark" || prefs.themeMode === "system")) {
+      themeMode = prefs.themeMode;
+    } else {
+      const legacyTheme = localStorage.getItem("optmentor_theme");
+      if (legacyTheme === "light" || legacyTheme === "dark") {
+        themeMode = legacyTheme;
+      }
+    }
+
+    let resolvedTheme = themeMode;
+    if (resolvedTheme === "system") {
+      resolvedTheme = "dark";
+      if (matchMedia("(prefers-color-scheme: light)").matches) {
+        resolvedTheme = "light";
+      }
+    }
+
+    const rootEl = document.documentElement;
+    rootEl.dataset.theme = resolvedTheme;
+
+    if (prefs && prefs.colorTheme) {
+      rootEl.dataset.colorTheme = prefs.colorTheme;
+    } else {
+      rootEl.dataset.colorTheme = "sage";
+    }
+
+    if (prefs && prefs.syntaxTheme) {
+      rootEl.dataset.syntaxTheme = prefs.syntaxTheme;
+    } else {
+      rootEl.dataset.syntaxTheme = "default";
+    }
+
+    if (prefs && (prefs.radius === "sharp" || prefs.radius === "round")) {
+      rootEl.dataset.radius = prefs.radius;
+    }
+
+    if (prefs && typeof prefs.uiScale === "number") {
+      rootEl.style.fontSize = String(Math.round(prefs.uiScale * 100)) + "%";
+    }
+
+    if (prefs && typeof prefs.fontSize === "number" && prefs.fontSize >= 8 && prefs.fontSize <= 100) {
+      rootEl.style.setProperty("--code-size", String(Math.round(prefs.fontSize)) + "px");
+    } else {
+      rootEl.style.setProperty("--code-size", "16px");
+    }
+
+    if (prefs && typeof prefs.codeFontWeight === "number" && prefs.codeFontWeight >= 100 && prefs.codeFontWeight <= 900) {
+      rootEl.style.setProperty("--code-weight", String(Math.round(prefs.codeFontWeight)));
+    }
+
+    if (prefs && (prefs.lineHeight === 1.4 || prefs.lineHeight === 1.55 || prefs.lineHeight === 1.75)) {
+      rootEl.style.setProperty("--code-line-ratio", String(prefs.lineHeight));
+    } else {
+      rootEl.style.setProperty("--code-line-ratio", "1.75");
+    }
+
+    if (prefs && prefs.ligatures === false) {
+      rootEl.style.setProperty("--code-ligatures", "none");
+    } else {
+      rootEl.style.setProperty("--code-ligatures", "normal");
+    }
+
+    if (prefs && prefs.colorTheme === "custom" && prefs.customTheme && typeof prefs.customTheme === "object") {
+      const modePalette = prefs.customTheme[resolvedTheme];
+      if (modePalette && typeof modePalette === "object" && typeof modePalette.canvas === "string") {
+        rootEl.style.setProperty("--canvas", modePalette.canvas);
+        if (typeof modePalette.surface === "string") {
+          rootEl.style.setProperty("--surface", modePalette.surface);
+        }
+        if (typeof modePalette.editorBg === "string") {
+          rootEl.style.setProperty("--editor-bg", modePalette.editorBg);
+        }
+        if (typeof modePalette.accent === "string") {
+          rootEl.style.setProperty("--accent", modePalette.accent);
+          rootEl.style.setProperty("--accent-fill", modePalette.accent);
+        }
+        document.getElementById("theme-color").content = modePalette.canvas;
+      }
+    } else if (resolvedTheme === "light") {
+      document.getElementById("theme-color").content = "#e3e2da";
+    }
+
+    if (prefs && typeof prefs.customAccent === "string" && /^#[0-9a-fA-F]{6}$/.test(prefs.customAccent)) {
+      rootEl.style.setProperty("--accent", prefs.customAccent);
+      rootEl.style.setProperty("--accent-fill", prefs.customAccent);
+    }
+  })();
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:opsz,wght@6..144,100..900&family=JetBrains+Mono:wght@100..800&display=swap">
+<link rel="stylesheet" href="./app.css">
+</head>
+<body data-mode="studio">
+<a class="skip-link" href="#main" id="skip-link">Skip to content</a>
+<header class="bar">
+  <div class="bar-inner bar-site" id="bar-site">
+    <div class="bar-left">
+      <a class="brand" href="#/">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+          <rect class="mark-bg" x="1" y="1" width="30" height="30" rx="9"/>
+          <rect class="mark-object" x="17.4" y="11.6" width="8.8" height="8.8" rx="2.4"/>
+          <path class="mark-link" d="M11 16H15.9M13.9 14L15.9 16L13.9 18"/>
+          <circle class="mark-origin" cx="8.3" cy="16" r="2.7"/>
+        </svg>
+        <span class="brand-name">OPTMentor <span>python</span></span>
+      </a>
+      <nav class="bar-nav" id="bar-nav" aria-label="Main">
+        <a class="bar-link" href="#/" data-nav="studio">Studio</a>
+        <a class="bar-link" href="#/examples" data-nav="examples">Examples</a>
+        <a class="bar-link" href="#/library" data-nav="library">Library</a>
+      </nav>
+    </div>
+    <div class="bar-mobile-studio" id="bar-mobile-studio"></div>
+    <div class="bar-end">
+      <button class="engine-pill" id="engine-pill" type="button" aria-label="Python runtime status" aria-expanded="false">
+        <span class="engine-dot" aria-hidden="true"></span>
+        <span class="engine-label" id="engine-label">Detecting</span>
+      </button>
+      <div class="bar-studio-actions" id="bar-studio-actions"></div>
+      <span class="bar-divider studio-desktop-only" aria-hidden="true"></span>
+      <button class="bar-icon" id="bar-customize" type="button" aria-label="Customize appearance and editor" title="Customize (Ctrl+Shift+Alt+S)">
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2.2" fill="var(--canvas)"/><circle cx="15" cy="12" r="2.2" fill="var(--canvas)"/><circle cx="10" cy="18" r="2.2" fill="var(--canvas)"/></svg>
+      </button>
+      <button class="bar-icon bar-theme" id="bar-theme" type="button" aria-label="Switch to the light theme">
+        <svg class="theme-sun" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6"/></svg>
+        <svg class="theme-moon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round"><path d="M20 14.6A8.2 8.2 0 0 1 9.4 4a8.2 8.2 0 1 0 10.6 10.6z"/></svg>
+      </button>
+      <div class="bar-studio-more" id="bar-studio-more"></div>
+      <button class="bar-icon bar-menu" id="bar-menu" type="button" aria-label="Menu" aria-expanded="false" aria-controls="bar-nav">
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path class="bar-menu-top" d="M4 8.5h16"/><path class="bar-menu-bottom" d="M4 15.5h16"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
+<main class="main" id="main" tabindex="-1"></main>
+<footer class="site-foot">
+  <div class="foot-inner">
+    <div class="foot-brand">
+      <a class="brand" href="#/">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+          <rect class="mark-bg" x="1" y="1" width="30" height="30" rx="9"/>
+          <rect class="mark-object" x="17.4" y="11.6" width="8.8" height="8.8" rx="2.4"/>
+          <path class="mark-link" d="M11 16H15.9M13.9 14L15.9 16L13.9 18"/>
+          <circle class="mark-origin" cx="8.3" cy="16" r="2.7"/>
+        </svg>
+        <span class="brand-name">OPTMentor <span>python</span></span>
+      </a>
+      <p>Python live preview: watch frames and objects change while you type, on desktop and mobile.</p>
+    </div>
+    <nav class="foot-links" aria-label="Footer">
+      <div>
+        <h2>Workspace</h2>
+        <ul>
+          <li><a href="#/">Studio</a></li>
+          <li><a href="#/examples">Examples</a></li>
+          <li><a href="#/library">Library</a></li>
+        </ul>
+      </div>
+      <div>
+        <h2>Runtime</h2>
+        <ul>
+          <li><a href="#/examples?topic=Testing">Test Runner</a></li>
+          <li><a href="#/examples?topic=Basics">Interactive Input</a></li>
+        </ul>
+      </div>
+    </nav>
+  </div>
+  <div class="foot-base">
+    <p>Runs locally via Python or directly in your browser via Pyodide WebAssembly.</p>
+  </div>
+</footer>
+<div id="popover-root"></div>
+<div id="modal-root"></div>
+<script type="module" src="./js/app.js"></script>
+</body>
+</html>

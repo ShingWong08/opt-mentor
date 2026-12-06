@@ -1,0 +1,17 @@
+{
+  "name": "OPTMentor",
+  "short_name": "OPTMentor",
+  "description": "Python live preview: watch variables, frames and objects update as you type.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#161c1a",
+  "theme_color": "#161c1a",
+  "icons": [
+    {
+      "src": "./favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
