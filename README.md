@@ -1,49 +1,15 @@
 <div align="center">
-
-<img src="web/favicon.svg" alt="OPTMentor" width="140" />
-
-# OPTMentor
-
-Type Python and watch stack frames, variables, heap objects, output, and tests update live as you type, on desktop, tablet, and phone.
-
-**English** · [繁體中文 (香港)](README-zh-hk.md)
-
-[![Python](https://img.shields.io/badge/Python-3.10%2B-A8D5E5?style=for-the-badge&logo=python&logoColor=1F2725)](https://www.python.org/)
-[![Pyodide](https://img.shields.io/badge/Pyodide-WASM-C9E4C5?style=for-the-badge&logo=webassembly&logoColor=1F2725)](https://pyodide.org/)
-[![Dependencies](https://img.shields.io/badge/Dependencies-Zero-F6D6A8?style=for-the-badge)](server.py)
-[![License](https://img.shields.io/badge/License-MIT-E3D4F3?style=for-the-badge)](README.md)
-
-[Features](#features) · [Quick Start](#quick-start) · [GitHub Pages](#deploy-to-github-pages) · [Shortcuts](#keyboard-shortcuts) · [Testing](#testing)
-
+  <img src="web/favicon.svg" alt="OPTMentor" width="96" />
+  <h1>OPTMentor</h1>
+  <p>Write Python and watch variables, call stacks, objects, and output update as you type.</p>
+  <p><strong>English</strong> · <a href="README-zh-hk.md">繁體中文 (香港)</a></p>
 </div>
-
----
-
-## Features
-
-- **Live Preview**: Traces Python execution automatically (~0.4s after you pause typing) and lets you scrub backward or forward across every execution step. Move the preview to the right, left, bottom, or top with `Alt+Arrow`.
-- **Interactive Memory Graph**: Inspects Global scope, call stack frames, closure frames, changed variables, and SVG reference arrows between variables and heap objects (lists, dicts, tuples, sets, classes, instances, generators).
-- **Dual Runtime Architecture**: Runs against your local Python interpreter via `server.py` (with LAN phone/tablet support and SQLite persistence) or falls back silently to browser-side Pyodide WebAssembly when hosted statically on GitHub Pages.
-- **Responsive Desktop & Mobile Studio**: Desktop provides Chrome-style multi-file tabs, line breakpoints, rectangular `Alt+Drag` column selection, and an iPad-friendly 120FPS split divider; mobile uses a single-row icon header, file switcher dropdown, live Output dock, and virtual-keyboard quick keys.
-- **Full Python 3.12+ Syntax Lexer**: Character-level tokenizer supporting f-string interpolation expressions, raw/byte/triple strings, decorators, numeric bases, built-in exceptions, dunder names, `#break` markers, and matching brackets.
-- **Deep Customization**: Press `Ctrl+Shift+Alt+S` (or open Options) to tune light/dark mode, 10 Japanese traditional color palettes, custom JSON theme import, custom WOFF2/TTF/OTF font upload, code size (8–100 px), weight, line height, and indentation.
-
----
 
 ## Quick Start
 
-### Option A — Use Directly on GitHub Pages
+### Run locally
 
-1. Push this repository to GitHub with Pages enabled (`GitHub Actions`).
-2. Open your published `https://<username>.github.io/<repo>/` URL.
-3. No backend installation is required — OPTMentor switches directly to the in-browser Pyodide WASM worker.
-
-> [!NOTE]
-> The first trace in static GitHub Pages mode downloads the Pyodide WebAssembly runtime once; subsequent runs execute locally inside your browser worker.
-
-### Option B — Run Locally with Python
-
-Requires **Python 3.10 or newer** with zero third-party packages.
+Requires **Python 3.10+**. No third-party packages needed.
 
 Double-click `start.cmd` on Windows, or run:
 
@@ -51,77 +17,63 @@ Double-click `start.cmd` on Windows, or run:
 python server.py --open
 ```
 
-The startup banner prints both your local URL (`http://localhost:8080/`) and your LAN URL (`http://<LAN-IP>:8080/`) so you can open the same Studio session on your iPad or phone.
+The server starts on `http://localhost:8080/` and prints a LAN address (`http://<LAN-IP>:8080/`) so you can open the same session on a phone or tablet over Wi-Fi. Optional flags: `--port <port>` and `--host <address>`.
 
-> [!TIP]
-> Scripts saved locally (`Ctrl+S`) are stored in SQLite (`data/snippets.sqlite3`) and synced across devices on your local network. In static GitHub Pages mode, saved scripts live in browser `localStorage`.
+### Run in the browser (GitHub Pages)
 
----
+No server or Python install required. In your GitHub repo, go to **Settings › Pages**, choose **Deploy from a branch** (`main` and `/ (root)`), and save. The root `index.html` redirects to `./web/` and runs Python inside a browser worker with Pyodide WebAssembly.
 
-## Deploy to GitHub Pages
+### Local vs. browser mode
 
-Two static paths work out of the box:
-
-| Method | Configuration | Behavior |
+| | Local (`server.py`) | Browser (GitHub Pages) |
 | --- | --- | --- |
-| **GitHub Actions (Recommended)** | Repo Settings › Pages › Source: **GitHub Actions** | `.github/workflows/pages.yml` publishes `web/` cleanly as site root |
-| **Branch Root** | Repo Settings › Pages › Source: **Deploy from a branch** (`main / root`) | Root `index.html` redirects cleanly to `./web/` while preserving query/hash routes |
+| Python runtime | Your local Python (isolated subprocess) | Pyodide WebAssembly in a browser worker |
+| Saved scripts | SQLite (`data/snippets.sqlite3`), shared on LAN | Browser `localStorage` on each device |
+| First run | Instant | Downloads Pyodide once, then runs locally |
 
----
+When running locally, you can also toggle between Local Python and Browser Pyodide from the runtime badge in the top bar.
 
-## Keyboard Shortcuts
+## What You Can Do
+
+- **Live memory preview**: Pause typing and inspect call frames, variables, heap objects with reference arrows, and `stdout` step by step. Scrub the timeline or click line numbers to set breakpoints.
+- **Interactive input & tests**: Handle `input()` prompts and run custom test cases alongside your script.
+- **Examples & Library**: Open built-in examples (basics, recursion, data structures, OOP, testing) or save, search, import, and export `.py` files.
+- **Editor & layout**: Multi-tab editing, autocomplete (`Ctrl+Space`), code formatting (`Ctrl+Shift+F`), find and replace, and a preview pane you can dock on any side (`Alt+Arrow`) on desktop, tablet, or phone.
+- **Themes & fonts**: Light/dark mode, 16 built-in themes, custom JSON themes, and custom fonts under **Customize** (`Ctrl+Shift+Alt+S`).
+
+## Common Shortcuts
 
 | Shortcut | Action |
 | --- | --- |
-| `Ctrl+R` / `Ctrl+E` | Reload trace / Stop execution |
-| `Ctrl+S` / `Ctrl+T` | Save script / New tab |
-| `Ctrl+O` / `Ctrl+Shift+O` | Open `.py` files / Open folder |
-| `Ctrl+J` / `Ctrl+K` | Delete line / Duplicate line down |
-| `Alt+Up/Down/Left/Right` | Move preview pane side (hold `Alt+Drag` in editor for rectangular selection) |
-| `Ctrl+Shift+Alt+S` / `` Ctrl+` `` | Open Customize drawer / Quick theme switcher |
+| `Ctrl+R` or `Ctrl+Enter` | Refresh preview |
+| `Ctrl+E` | Stop running code |
+| `Alt+,` / `Alt+.` | Previous / next step |
+| `Alt+Arrow` | Move preview pane (right, left, below, above) |
+| `Ctrl+S` | Save script to Library |
+| `Ctrl+Shift+F` | Format code |
+| `` Ctrl+` `` / `Ctrl+Shift+Alt+S` | Switch theme / open Customize |
 
----
+See the full list inside the app under **Customize › Keyboard**.
 
-## Project Structure
+## Project Layout
 
 ```text
-OPT_Mentor/
-├── .github/workflows/pages.yml   # GitHub Pages deployment workflow (publishes web/)
-├── index.html                    # Root static redirect fallback to ./web/
-├── server.py                     # Zero-dependency local HTTP server & API
-├── start.cmd                     # Windows one-click launcher
+opt-mentor/
+├── server.py        # Local HTTP server and API (stdlib only)
+├── start.cmd        # Windows launcher
+├── index.html       # Redirects to ./web/ for GitHub Pages
 ├── optmentor/
-│   ├── runner.py                 # Isolated Python subprocess runner
-│   └── store.py                  # Thread-safe SQLite snippet repository
-├── tests/                        # Unit & HTTP integration tests
-└── web/                          # Self-contained frontend & Pyodide worker assets
-    ├── app.css
-    ├── index.html
-    ├── js/
-    └── py/
+│   ├── runner.py    # Runs Python code in isolated subprocesses
+│   └── store.py     # SQLite storage for saved scripts
+├── web/             # Static frontend, Pyodide worker, and Python tracer
+└── tests/           # Unit and server tests
 ```
 
----
-
 ## Testing
-
-Run the full unit and server integration test suite without creating bytecode cache directories:
 
 ```bash
 python -B -W error::SyntaxWarning -W error::ResourceWarning -m unittest discover -s tests -v
 ```
-
----
-
-## Support
-
-<div align="center">
-
-[![Star History Chart](https://api.star-history.com/svg?repos=ShingWong08/OPT_Mentor&type=Date)](https://www.star-history.com/#ShingWong08/OPT_Mentor&Date)
-
-</div>
-
----
 
 ## License
 
