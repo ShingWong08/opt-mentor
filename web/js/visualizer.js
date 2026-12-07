@@ -30,7 +30,8 @@ let portCounter = 0;
  *     Mandatory:
  *         - containerEl (HTMLElement): Host container for the memory graph.
  * Returns:
- *     object: { renderStep(step, prevStep, options), destroy() }.
+ *     object: { renderStep(step, prevStep, options), refreshArrows(), destroy() }.
+ *     renderStep's options.flashChanges lights up the values that changed since prevStep.
  */
 export function createMemoryVisualizer(containerEl) {
   const canvas = h("div", { class: "viz-canvas", tabindex: "0", "aria-label": "Memory visualization" });
@@ -91,6 +92,7 @@ export function createMemoryVisualizer(containerEl) {
     renderStep(step, prevStep = null, options = {}) {
       hotHeapId = null;
       canvas.classList.toggle("is-empty", !step);
+      canvas.classList.toggle("is-stepping", options.flashChanges === true);
       renderStepContents(columns, step, prevStep, options);
       if (!step || options.showArrows === false) {
         clear(svg);

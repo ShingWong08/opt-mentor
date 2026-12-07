@@ -38,7 +38,7 @@ When running locally, you can also toggle between Local Python and Browser Pyodi
 - **Live memory preview**: Pause typing and inspect call frames, variables, heap objects with reference arrows, and `stdout` step by step. Scrub the timeline or click line numbers to set breakpoints.
 - **Interactive input & tests**: Handle `input()` prompts and run custom test cases alongside your script.
 - **Examples & Library**: Open built-in examples (basics, recursion, data structures, OOP, testing) or save, search, import, and export `.py` files.
-- **Editor & layout**: Multi-tab editing, autocomplete (`Ctrl+Space`), code formatting (`Ctrl+Shift+F`), find and replace, and a preview pane you can dock on any side (`Alt+Arrow`) on desktop, tablet, or phone.
+- **Editor & layout**: Multi-tab editing, autocomplete (`Ctrl+Space`; `Tab` inserts a suggestion, `Enter` always starts a new line), code formatting (`Ctrl+Shift+F`), find and replace, and a preview pane you can dock on any side (`Alt+Arrow`) on desktop, tablet, or phone.
 - **Themes & fonts**: Light/dark mode, 16 built-in themes, custom JSON themes, and custom fonts under **Customize** (`Ctrl+Shift+Alt+S`).
 
 ## Common Shortcuts
@@ -54,6 +54,17 @@ When running locally, you can also toggle between Local Python and Browser Pyodi
 | `` Ctrl+` `` / `Ctrl+Shift+Alt+S` | Switch theme / open Customize |
 
 See the full list inside the app under **Customize › Keyboard**.
+
+## Event Log (for Tracking Down Editor Bugs)
+
+The page always records keys, text input, clicks, drags, scrolling, focus changes, popups (autocomplete with its suggestions, docstring, dialogs, toasts) and JavaScript errors. Each entry includes the caret line and column, the current line's text, and which popups were open. Entries also show `"prevented": true` when the editor swallowed a key or click.
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+Alt+B` | Mark "a bug just happened here", saving the full code with it |
+| `Ctrl+Alt+L` | Download this page's log as `.jsonl` |
+
+With `server.py` running, the log is also written to `data/eventlog/<date>-<time>-<id>.jsonl`, one file per page load (a phone on the LAN included). Pyodide mode keeps only the last 20,000 entries in memory, so download the log before you reload.
 
 ## Project Layout
 

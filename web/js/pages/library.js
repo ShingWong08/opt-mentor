@@ -18,7 +18,6 @@ export async function libraryPage(mainElement) {
     type: "search",
     placeholder: "Search saved scripts...",
     "aria-label": "Search saved scripts",
-    style: { maxWidth: "320px" },
     oninput: () => {
       query = searchInput.value.trim().toLowerCase();
       renderList();

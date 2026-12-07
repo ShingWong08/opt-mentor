@@ -24,7 +24,13 @@ class ServerIntegrationTests(unittest.TestCase):
         self.tempDir = tempfile.TemporaryDirectory(prefix = "optmentor_test_")
         self.dbPath = Path(self.tempDir.name) / "snippets.sqlite3"
         self.store = SnippetStore(dbPath = self.dbPath)
-        self.httpd = server.MentorServer("127.0.0.1", 0, snippetStore = self.store)
+        self.eventLogFolder = Path(self.tempDir.name) / "eventlog"
+        self.httpd = server.MentorServer(
+            "127.0.0.1",
+            0,
+            snippetStore = self.store,
+            eventLogFolder = self.eventLogFolder,
+        )
         self.port = self.httpd.server_port
         self.thread = threading.Thread(target = self.httpd.serve_forever, daemon = True)
         self.thread.start()
@@ -185,6 +191,45 @@ class ServerIntegrationTests(unittest.TestCase):
         status, deleted = self._request("DELETE", f"/api/snippets/{snippetId}")
         self.assertEqual(status, HTTPStatus.OK)
         self.assertEqual(deleted["deleted"], snippetId)
+
+    def testEventLogAppendsPerSession(self) -> None:
+        """Verify event batches append to one JSON-lines file and unsafe ids are refused."""
+
+        sessionId = "20261207-153012-k3f9"
+        firstBatch = [
+            {"ms": 1, "type": "keydown", "key": "a"},
+            {"ms": 2, "type": "input", "data": "中"},
+        ]
+        secondBatch = [{"ms": 3, "type": "mark", "code": "print(1)\n"}]
+
+        for eachBatch in (firstBatch, secondBatch):
+            status, payload = self._request(
+                "POST",
+                "/api/eventlog",
+                body = {"session": sessionId, "entries": eachBatch},
+            )
+            self.assertEqual(status, HTTPStatus.OK)
+            self.assertEqual(payload["written"], len(eachBatch))
+
+        logText = (self.eventLogFolder / f"{sessionId}.jsonl").read_text(encoding = "utf-8")
+        loggedEntries = []
+        for eachLine in logText.splitlines():
+            loggedEntries.append(json.loads(eachLine))
+        self.assertEqual(loggedEntries, firstBatch + secondBatch)
+
+        status, _ = self._request(
+            "POST",
+            "/api/eventlog",
+            body = {"session": "../escape", "entries": []},
+        )
+        self.assertEqual(status, HTTPStatus.BAD_REQUEST)
+
+        status, _ = self._request(
+            "POST",
+            "/api/eventlog",
+            body = {"session": sessionId, "entries": "not a list"},
+        )
+        self.assertEqual(status, HTTPStatus.BAD_REQUEST)
 
 
 if __name__ == "__main__":

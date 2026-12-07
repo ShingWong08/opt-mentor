@@ -3,6 +3,8 @@
 const TOAST_MS = 3000;
 // PageUp / PageDown in a quick pick jump this many rows, about one visible screen of the list.
 const QUICK_PICK_PAGE_ROWS = 8;
+// Read live, so turning on reduced motion in the OS applies without a reload.
+const REDUCED_MOTION = window.matchMedia("(prefers-reduced-motion: reduce)");
 
 const ICON_PATHS = {
   play: '<path d="M4.2 2.4L13.4 8l-9.2 5.6z"/>',
@@ -167,6 +169,49 @@ export function icon(name, size = 16, extraClass = "") {
 }
 
 /**
+ * Remove an element after its exit animation. Adds .is-leaving, whose rules in app.css play the
+ * exit and stop the element taking clicks at once, then removes it when the exit has finished.
+ * Looping animations inside it (a spinner) are not waited for.
+ *
+ * Parameters:
+ *     Mandatory:
+ *         - element (Element): The popup, dialog or toast to remove.
+ */
+export function removeWithExit(element) {
+  if (element.classList.contains("is-leaving")) {
+    return;
+  }
+
+  element.classList.add("is-leaving");
+  const endings = [];
+  for (const eachAnimation of element.getAnimations({ subtree: true })) {
+    if (eachAnimation.effect.getTiming().iterations !== Infinity) {
+      endings.push(eachAnimation.finished);
+    }
+  }
+  // allSettled: an exit cut short (its element removed by someone else) still ends here.
+  Promise.allSettled(endings).then(() => element.remove());
+}
+
+/**
+ * Apply a DOM change as a View Transition, so parts with a view-transition-name in app.css
+ * glide to their new places. Applies it directly when the browser has no View Transitions
+ * or the user asked for reduced motion.
+ *
+ * Parameters:
+ *     Mandatory:
+ *         - change (Function): Synchronous DOM update.
+ */
+export function withViewTransition(change) {
+  if (!document.startViewTransition || REDUCED_MOTION.matches) {
+    change();
+    return;
+  }
+
+  document.startViewTransition(change);
+}
+
+/**
  * Show a transient notification pill under the header; errors stay until dismissed.
  *
  * Parameters:
@@ -179,7 +224,7 @@ export function icon(name, size = 16, extraClass = "") {
  */
 export function toast(message, { isError = false } = {}) {
   for (const eachToast of document.querySelectorAll(".toast")) {
-    eachToast.remove();
+    removeWithExit(eachToast);
   }
 
   clearTimeout(toastTimer);
@@ -194,11 +239,11 @@ export function toast(message, { isError = false } = {}) {
         type: "button",
         class: "toast-close",
         "aria-label": "Dismiss message",
-        onclick: () => toastEl.remove(),
+        onclick: () => removeWithExit(toastEl),
       }, icon("close", 15)),
     );
   } else {
-    toastTimer = setTimeout(() => toastEl.remove(), TOAST_MS);
+    toastTimer = setTimeout(() => removeWithExit(toastEl), TOAST_MS);
   }
 
   document.body.append(toastEl);
@@ -226,7 +271,7 @@ export function modal({ title, body, actions, wide = false }) {
 
     const close = (value) => {
       document.removeEventListener("keydown", onKeyDown);
-      clear(root);
+      removeWithExit(backdrop);
       if (previousFocus && previousFocus.focus) {
         previousFocus.focus();
       }
@@ -371,7 +416,7 @@ export function quickPick({
      */
     function finish(selectedItem) {
       closeActiveQuickPick = null;
-      backdrop.remove();
+      removeWithExit(backdrop);
       if (previousFocus && previousFocus.focus) {
         previousFocus.focus();
       }

@@ -1,7 +1,7 @@
 // Interactive Python code editor with full syntax highlighting, line-number breakpoints,
 // step execution gutter markers, autocomplete, docstring inspect, find/replace, and mobile quick-keys.
 
-import { clear, h, icon, toast } from "./dom.js";
+import { clear, h, icon, removeWithExit, toast } from "./dom.js";
 import { highlightPython, findMatchingBracket } from "./lexer.js";
 import { formatPythonCode } from "./formatter.js";
 import { getPreferences } from "./preferences.js";
@@ -17,6 +17,17 @@ const CLOSING_CHARS = new Set([")", "]", "}", '"', "'"]);
 const AUTO_CLOSE_NEXT_CHARS = new Set(["", " ", "\t", "\n", "\r", ")", "]", "}", ",", ":", ";"]);
 const QUOTE_CHARS = new Set(['"', "'"]);
 const STRING_PREFIX_RE = /^(?:f|r|b|u|fr|rf|br|rb)$/i;
+// Pause after the last key before asking for suggestions. An open popup is re-filtered on every
+// key, so this only decides how soon new names appear; the lookup itself takes under 1 ms locally.
+const AUTOCOMPLETE_DELAY_MS = 50;
+// Shortest word that opens suggestions by itself; Ctrl+Space and "." open them at any length.
+const MIN_AUTOCOMPLETE_PREFIX = 2;
+const WORD_BEFORE_CARET_RE = /[A-Za-z_][A-Za-z0-9_]*$/;
+const AFTER_DOT_RE = /\.\s*[A-Za-z0-9_]*$/;
+// Keys that move the caret off the word being completed, which closes the popup.
+const CARET_MOVE_KEYS = new Set(["ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]);
+// Python indents with spaces and tabs only, so the indent guides measure just those.
+const LEADING_WHITESPACE_RE = /^[ \t]*/;
 const QUICK_KEYS = [
   { label: "Tab", title: "Indent", action: "tab", word: true },
   { label: "Out", title: "Outdent", action: "outdent", word: true },
@@ -135,12 +146,15 @@ export function createPythonEditor({
   let errorLine = null;
   const breakpoints = new Set();
   let lastRenderedLineCount = -1;
+  // The --indent last written to each line-mark row, so unchanged rows are not restyled.
+  let renderedIndents = [];
   let activeAcPopup = null;
   let activeDocPopup = null;
   let acTimer = null;
   let acSelectedIndex = 0;
   let acItems = [];
-  let acReplaceStart = 0;
+  let acWordStart = 0;
+  let acRequestId = 0;
   let enterSuppressUntil = 0;
   let boxSel = null;
   let isBoxDragging = false;
@@ -508,6 +522,8 @@ export function createPythonEditor({
     pre.scrollTop = textarea.scrollTop;
     pre.scrollLeft = textarea.scrollLeft;
     lineMarks.scrollTop = textarea.scrollTop;
+    // The rows span the whole width, so only their indent guides follow horizontal scrolling.
+    lineMarks.style.setProperty("--scroll-x", `${textarea.scrollLeft}px`);
     gutter.scrollTop = textarea.scrollTop;
     if (boxSel) {
       renderBoxSelection();
@@ -553,25 +569,25 @@ export function createPythonEditor({
       matchBadge.hidden = true;
     }
 
-    const lineCount = code.split("\n").length;
-    refreshGutterAndMarks(lineCount, pos.line);
+    refreshGutterAndMarks(pos.line);
     syncScroll();
   }
 
   /**
-   * Update gutter rows (breakpoints + step arrows) and backdrop line highlights.
+   * Update gutter rows (breakpoints + step arrows) and the backdrop rows behind the code:
+   * line highlights, plus one indent guide per indentation level of each line.
    *
    * Parameters:
    *     Mandatory:
-   *         - lineCount (number): Total line count in the active document.
    *         - activeLine (number): Current 1-based cursor line number.
    */
-  function refreshGutterAndMarks(lineCount, activeLine) {
-    if (lineCount !== lastRenderedLineCount) {
+  function refreshGutterAndMarks(activeLine) {
+    const lines = textarea.value.split("\n");
+    if (lines.length !== lastRenderedLineCount) {
       const gutterFrag = document.createDocumentFragment();
       const marksFrag = document.createDocumentFragment();
 
-      for (let lineNum = 1; lineNum <= lineCount; lineNum += 1) {
+      for (let lineNum = 1; lineNum <= lines.length; lineNum += 1) {
         const gRow = h("div", { class: "gutter-row", "data-line": lineNum },
           h("span", { class: "gutter-bp" }),
           h("span", { class: "gutter-arrow" }),
@@ -582,9 +598,12 @@ export function createPythonEditor({
 
       gutter.replaceChildren(gutterFrag);
       lineMarks.replaceChildren(marksFrag);
-      lastRenderedLineCount = lineCount;
+      lastRenderedLineCount = lines.length;
+      renderedIndents = [];
     }
 
+    const tabSize = getPreferences().tabSize || 4;
+    const hasFocus = document.activeElement === textarea;
     const gutterRows = gutter.children;
     const markRows = lineMarks.children;
     for (let index = 0; index < gutterRows.length; index += 1) {
@@ -595,24 +614,28 @@ export function createPythonEditor({
       const isCur = curStepLine === lineNum;
       const isPrev = prevStepLine === lineNum;
       const isErr = errorLine === lineNum;
-      const isActive = activeLine === lineNum;
+      const isActive = hasFocus && activeLine === lineNum;
 
       gRow.classList.toggle("has-bp", hasBp);
       gRow.classList.toggle("is-cur", isCur && !isPrev);
       gRow.classList.toggle("is-prev", isPrev && !isCur);
       gRow.classList.toggle("is-both", isCur && isPrev);
       gRow.classList.toggle("is-error", isErr);
-      gRow.classList.toggle("is-active", isActive && document.activeElement === textarea);
+      gRow.classList.toggle("is-active", isActive);
 
-      mRow.className = "line-mark-row";
-      if (isErr) {
-        mRow.classList.add("is-error");
-      } else if (isCur) {
-        mRow.classList.add("is-cur");
-      } else if (isPrev) {
-        mRow.classList.add("is-prev");
-      } else if (isActive && document.activeElement === textarea) {
-        mRow.classList.add("is-active");
+      // A row can hold several states; app.css orders their colours so the error wins,
+      // then the current step, then the previous step, then the caret line.
+      mRow.classList.toggle("is-active", isActive);
+      mRow.classList.toggle("is-prev", isPrev);
+      mRow.classList.toggle("is-cur", isCur);
+      mRow.classList.toggle("is-error", isErr);
+
+      const lineText = lines[index];
+      const leadingLength = LEADING_WHITESPACE_RE.exec(lineText)[0].length;
+      const indentColumns = charIndexToVisualCol(lineText, leadingLength, tabSize);
+      if (renderedIndents[index] !== indentColumns) {
+        mRow.style.setProperty("--indent", String(indentColumns));
+        renderedIndents[index] = indentColumns;
       }
     }
   }
@@ -630,18 +653,64 @@ export function createPythonEditor({
   }
 
   /**
+   * Close the autocomplete popup and cancel the lookup that is waiting or on its way, so a late
+   * answer cannot reopen it.
+   */
+  function closeCompletionPopup() {
+    clearTimeout(acTimer);
+    acRequestId += 1;
+    if (activeAcPopup) {
+      removeWithExit(activeAcPopup);
+      activeAcPopup = null;
+    }
+    acItems = [];
+  }
+
+  /**
    * Close autocomplete and docstring popups if open.
    */
   function closePopups() {
-    if (activeAcPopup) {
-      activeAcPopup.remove();
-      activeAcPopup = null;
-      acItems = [];
-    }
+    closeCompletionPopup();
     if (activeDocPopup) {
-      activeDocPopup.remove();
+      removeWithExit(activeDocPopup);
       activeDocPopup = null;
     }
+  }
+
+  /**
+   * Read the word being typed at the caret.
+   *
+   * Returns:
+   *     object: { prefix, wordStart, isAfterDot }; prefix is "" after a space, ":" or a dot,
+   *         wordStart is the offset the prefix starts at.
+   */
+  function readCompletionContext() {
+    const caret = textarea.selectionStart;
+    const lineStart = textarea.value.lastIndexOf("\n", caret - 1) + 1;
+    const beforeCursor = textarea.value.slice(lineStart, caret);
+    const wordMatch = beforeCursor.match(WORD_BEFORE_CARET_RE);
+    let prefix = "";
+    if (wordMatch) {
+      prefix = wordMatch[0];
+    }
+    return {
+      prefix,
+      wordStart: caret - prefix.length,
+      isAfterDot: AFTER_DOT_RE.test(beforeCursor),
+    };
+  }
+
+  /**
+   * Whether the caret context should open suggestions without Ctrl+Space.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - context (object): From readCompletionContext.
+   * Returns:
+   *     boolean: true after a dot, or inside a word of MIN_AUTOCOMPLETE_PREFIX or more characters.
+   */
+  function wantsSuggestions(context) {
+    return context.isAfterDot || context.prefix.length >= MIN_AUTOCOMPLETE_PREFIX;
   }
 
   /**
@@ -671,60 +740,102 @@ export function createPythonEditor({
     if (!onComplete || readOnly) {
       return;
     }
-    const pos = getCursorPosition();
-    const lineStart = textarea.value.lastIndexOf("\n", pos.offset - 1) + 1;
-    const beforeCursor = textarea.value.slice(lineStart, pos.offset);
-    const wordMatch = beforeCursor.match(/([A-Za-z_][A-Za-z0-9_]*)$/);
-    const afterDot = /\.\s*([A-Za-z0-9_]*)$/.test(beforeCursor);
-
-    if (!forceShow && !afterDot && (!wordMatch || wordMatch[1].length < 2)) {
-      if (activeAcPopup) {
-        activeAcPopup.remove();
-        activeAcPopup = null;
-      }
+    const context = readCompletionContext();
+    if (!forceShow && !wantsSuggestions(context)) {
+      closeCompletionPopup();
       return;
     }
 
-    let replaceLen = 0;
-    if (wordMatch) {
-      replaceLen = wordMatch[1].length;
-    }
-    acReplaceStart = pos.offset - replaceLen;
-
+    acRequestId += 1;
+    const requestId = acRequestId;
+    const requestCode = textarea.value;
+    const requestCaret = textarea.selectionStart;
+    const pos = getCursorPosition();
+    let suggestions = [];
     try {
-      const suggestions = await onComplete(textarea.value, pos.line, pos.column);
-      if (!suggestions || suggestions.length === 0) {
-        if (activeAcPopup) {
-          activeAcPopup.remove();
-          activeAcPopup = null;
-        }
-        return;
-      }
-      showAutocompletePopup(suggestions);
+      suggestions = await onComplete(requestCode, pos.line, pos.column);
     } catch {
-      // Ignore transient completion errors while typing.
+      // A lookup that fails while typing is dropped; the next key asks again.
+      return;
     }
+
+    // Typing, a caret move or an accepted suggestion since the request makes this answer stale:
+    // showing it is what let Enter or Tab insert into the wrong place.
+    const isStale = requestId !== acRequestId
+      || textarea.value !== requestCode
+      || textarea.selectionStart !== requestCaret
+      || document.activeElement !== textarea;
+    if (isStale) {
+      return;
+    }
+    showMatchingSuggestions(suggestions, context);
   }
 
   /**
-   * Render autocomplete menu at the caret position.
+   * Show the suggestions that still start with the typed word, or close the popup when none do.
    *
    * Parameters:
    *     Mandatory:
    *         - suggestions (Array<object>): Completion items ({ name, kind }).
+   *         - context (object): From readCompletionContext.
    */
-  function showAutocompletePopup(suggestions) {
-    if (activeAcPopup) {
-      activeAcPopup.remove();
+  function showMatchingSuggestions(suggestions, context) {
+    const lowerPrefix = context.prefix.toLowerCase();
+    const matching = [];
+    for (const eachItem of suggestions) {
+      // An item equal to the typed word would insert nothing and only sit in the way.
+      if (eachItem.name !== context.prefix && eachItem.name.toLowerCase().startsWith(lowerPrefix)) {
+        matching.push(eachItem);
+      }
     }
+
+    if (matching.length === 0) {
+      closeCompletionPopup();
+      return;
+    }
+    showAutocompletePopup(matching, context.wordStart);
+  }
+
+  /**
+   * Re-filter the open popup as the word changes, without waiting for a new lookup; close it
+   * once the caret has left the word it was opened for.
+   */
+  function refilterCompletionPopup() {
+    if (!activeAcPopup) {
+      return;
+    }
+    const context = readCompletionContext();
+    if (context.wordStart !== acWordStart || !wantsSuggestions(context)) {
+      closeCompletionPopup();
+      return;
+    }
+    showMatchingSuggestions(acItems, context);
+  }
+
+  /**
+   * Render autocomplete menu at the caret position. An open menu is refilled in place, so its
+   * opening animation plays once rather than on every keystroke.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - suggestions (Array<object>): Completion items ({ name, kind }).
+   *         - wordStart (number): Offset where the word they complete starts.
+   */
+  function showAutocompletePopup(suggestions, wordStart) {
     acItems = suggestions;
+    acWordStart = wordStart;
     acSelectedIndex = 0;
+    if (!activeAcPopup) {
+      activeAcPopup = h("div", { class: "ac-popup", role: "listbox" });
+      document.body.append(activeAcPopup);
+    }
+    const popup = activeAcPopup;
     const coords = estimateCaretCoords();
-    const popup = h("div", {
-      class: "ac-popup",
-      role: "listbox",
-      style: { left: `${coords.left}px`, top: `${coords.top}px` },
-    });
+    popup.style.left = `${coords.left}px`;
+    popup.style.top = `${coords.top}px`;
+    popup.replaceChildren();
+    // The first item is selected again, so show it.
+    popup.scrollTop = 0;
 
     for (const [index, eachItem] of suggestions.entries()) {
       const btn = h("button", {
@@ -739,9 +850,6 @@ export function createPythonEditor({
       }, h("span", {}, eachItem.name), h("span", { class: "ac-kind" }, eachItem.kind));
       popup.append(btn);
     }
-
-    document.body.append(popup);
-    activeAcPopup = popup;
   }
 
   /**
@@ -752,9 +860,11 @@ export function createPythonEditor({
    *         - completionText (string): Symbol identifier to insert.
    */
   function applyCompletion(completionText) {
-    const end = textarea.selectionStart;
-    textarea.setSelectionRange(acReplaceStart, end);
+    // Replace the word as it is now, not as it was when the suggestions were looked up.
+    const context = readCompletionContext();
+    textarea.setSelectionRange(context.wordStart, textarea.selectionStart);
     insertTextPreservingUndo(textarea, completionText);
+    // Also cancels the lookup the insertion just scheduled, so the popup does not reopen.
     closePopups();
   }
 
@@ -893,7 +1003,7 @@ export function createPythonEditor({
     } else {
       breakpoints.add(lineNum);
     }
-    refreshGutterAndMarks(textarea.value.split("\n").length, getCursorPosition().line);
+    refreshGutterAndMarks(getCursorPosition().line);
     if (onBreakpointsChange) {
       onBreakpointsChange(new Set(breakpoints));
     }
@@ -951,7 +1061,8 @@ export function createPythonEditor({
     }
     clearTimeout(acTimer);
     if (!isApplyingBoxEdit) {
-      acTimer = setTimeout(() => triggerAutocomplete(false), 180);
+      refilterCompletionPopup();
+      acTimer = setTimeout(() => triggerAutocomplete(false), AUTOCOMPLETE_DELAY_MS);
     }
   });
 
@@ -1247,13 +1358,17 @@ export function createPythonEditor({
         moveAcSelection(-1);
         return;
       }
-      if (event.key === "Enter" || event.key === "Tab") {
+      if (event.key === "Tab" && !event.shiftKey) {
         event.preventDefault();
         const picked = acItems[acSelectedIndex];
         if (picked) {
           applyCompletion(picked.name);
         }
         return;
+      }
+      // Enter always starts a new line (only Tab inserts a suggestion); caret moves leave the word.
+      if (event.key === "Enter" || CARET_MOVE_KEYS.has(event.key)) {
+        closeCompletionPopup();
       }
     }
 
@@ -1337,15 +1452,19 @@ export function createPythonEditor({
     if (handledAction === "enter") {
       enterSuppressUntil = performance.now() + 80;
     }
+    // Auto-pairs, Enter between brackets and Tab place the caret after their edit, so the input
+    // event's refresh drew the caret line and Ln/Col one step early.
+    if (event.defaultPrevented) {
+      refreshAll();
+    }
   });
 
   const onDocPointerDown = (event) => {
     if (activeAcPopup && !activeAcPopup.contains(event.target)) {
-      activeAcPopup.remove();
-      activeAcPopup = null;
+      closeCompletionPopup();
     }
     if (activeDocPopup && !activeDocPopup.contains(event.target)) {
-      activeDocPopup.remove();
+      removeWithExit(activeDocPopup);
       activeDocPopup = null;
     }
   };
@@ -1399,21 +1518,21 @@ export function createPythonEditor({
     setStepLines(nextCurLine, nextPrevLine) {
       curStepLine = nextCurLine;
       prevStepLine = nextPrevLine;
-      refreshGutterAndMarks(textarea.value.split("\n").length, getCursorPosition().line);
+      refreshGutterAndMarks(getCursorPosition().line);
       if (nextCurLine) {
         scrollLineIntoView(textarea, nextCurLine, getLineHeightPx());
       }
     },
     setErrorLine(nextErrorLine) {
       errorLine = nextErrorLine;
-      refreshGutterAndMarks(textarea.value.split("\n").length, getCursorPosition().line);
+      refreshGutterAndMarks(getCursorPosition().line);
     },
     setBreakpoints(nextSet) {
       breakpoints.clear();
       for (const eachLine of nextSet) {
         breakpoints.add(eachLine);
       }
-      refreshGutterAndMarks(textarea.value.split("\n").length, getCursorPosition().line);
+      refreshGutterAndMarks(getCursorPosition().line);
     },
     getBreakpoints() {
       return new Set(breakpoints);
@@ -1683,6 +1802,7 @@ function handlePythonKeydown(textarea, event) {
   const value = textarea.value;
   const start = textarea.selectionStart;
   const end = textarea.selectionEnd;
+  const tabSize = getPreferences().tabSize || 4;
 
   if (event.key === "Tab" && !event.ctrlKey && !event.altKey) {
     event.preventDefault();
@@ -1692,6 +1812,7 @@ function handlePythonKeydown(textarea, event) {
 
   if (event.key === "Enter" && !event.ctrlKey && !event.metaKey && !event.altKey) {
     event.preventDefault();
+    const indentUnit = " ".repeat(tabSize);
     const lineStart = value.lastIndexOf("\n", start - 1) + 1;
     const beforeCursor = value.slice(lineStart, start);
     const indentMatch = beforeCursor.match(/^ */);
@@ -1707,15 +1828,15 @@ function handlePythonKeydown(textarea, event) {
       || (prevChar === "[" && nextChar === "]")
       || (prevChar === "{" && nextChar === "}")
     ) {
-      const inner = "\n" + indent + "    \n" + indent;
+      const inner = "\n" + indent + indentUnit + "\n" + indent;
       insertTextPreservingUndo(textarea, inner);
-      const cursorTarget = start + 1 + indent.length + 4;
+      const cursorTarget = start + 1 + indent.length + tabSize;
       textarea.setSelectionRange(cursorTarget, cursorTarget);
       return "enter";
     }
 
     if (/:\s*(#.*)?$/.test(beforeCursor)) {
-      indent += "    ";
+      indent += indentUnit;
     }
     insertTextPreservingUndo(textarea, "\n" + indent);
     return "enter";
@@ -1724,7 +1845,10 @@ function handlePythonKeydown(textarea, event) {
   if (event.key === "Backspace" && start === end && start > 0) {
     const prevChar = value[start - 1];
     const nextChar = value[start];
-    if (AUTO_PAIRS[prevChar] === nextChar) {
+    // At the end of the file nextChar is undefined, and so is AUTO_PAIRS of any non-bracket:
+    // without the first check every Backspace there took this one-character path and skipped
+    // the indent-level deletion below.
+    if (AUTO_PAIRS[prevChar] !== undefined && AUTO_PAIRS[prevChar] === nextChar) {
       event.preventDefault();
       textarea.setSelectionRange(start - 1, start + 1);
       insertTextPreservingUndo(textarea, "");
@@ -1734,10 +1858,11 @@ function handlePythonKeydown(textarea, event) {
     const lineStart = value.lastIndexOf("\n", start - 1) + 1;
     const beforeCursor = value.slice(lineStart, start);
     if (beforeCursor.length > 0 && /^ +$/.test(beforeCursor)) {
+      // In leading spaces, delete back to the previous indent level instead of one space.
       event.preventDefault();
-      let dropCount = beforeCursor.length % 4;
+      let dropCount = beforeCursor.length % tabSize;
       if (dropCount === 0) {
-        dropCount = 4;
+        dropCount = tabSize;
       }
       textarea.setSelectionRange(start - dropCount, start);
       insertTextPreservingUndo(textarea, "");
@@ -2064,6 +2189,7 @@ function toggleLineComments(textarea) {
 
 /**
  * Insert replacement text while keeping native browser undo stack intact when supported.
+ * An empty text deletes the selection.
  *
  * Parameters:
  *     Mandatory:
@@ -2072,7 +2198,13 @@ function toggleLineComments(textarea) {
  */
 function insertTextPreservingUndo(textarea, text) {
   textarea.focus();
-  if (text.includes("\n") || !document.execCommand("insertText", false, text)) {
+  let command = "insertText";
+  // Chrome's insertText with "" leaves the caret before the final newline when it empties the
+  // last line, so the caret seemed to jump up a line; "delete" keeps it on the emptied line.
+  if (text === "" && textarea.selectionStart !== textarea.selectionEnd) {
+    command = "delete";
+  }
+  if (text.includes("\n") || !document.execCommand(command, false, text)) {
     textarea.setRangeText(text, textarea.selectionStart, textarea.selectionEnd, "end");
     textarea.dispatchEvent(new Event("input", { bubbles: true }));
   }

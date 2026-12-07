@@ -7,6 +7,30 @@ import unittest
 from web.py import analyzer
 
 
+def suggestedNames(
+    code: str,
+    lineNumber: int,
+    columnOffset: int,
+) -> list[str]:
+    """
+    Return the names analyzer.completeCode suggests, in their order.
+
+    Parameters:
+        Mandatory:
+            - code (str): Full Python source code.
+            - lineNumber (int): 1-based cursor line.
+            - columnOffset (int): 0-based cursor column.
+    Returns:
+        list[str]: Suggested names, best first.
+    """
+
+    names = []
+    for eachItem in analyzer.completeCode(code, lineNumber, columnOffset):
+        names.append(eachItem["name"])
+
+    return names
+
+
 class AnalyzerTests(unittest.TestCase):
     """Verify static AST completion and symbol docstring lookup."""
 
@@ -45,6 +69,38 @@ class AnalyzerTests(unittest.TestCase):
             names.append(eachItem["name"])
         self.assertIn("compute_total", names)
         self.assertIn("compile", names)
+
+    def testHalfTypedLineStillSuggestsLoopVariables(self) -> None:
+        """Verify "if inde" inside a loop offers the loop's tuple target before IndexError."""
+
+        code = (
+            'print("hello world!")\n'
+            "def wrapper(x):\n"
+            "    for index, value in enumerate(x):\n"
+            "        if inde\n"
+        )
+        names = suggestedNames(code, 4, 15)
+        self.assertEqual(names[0], "index")
+        self.assertIn("IndexError", names)
+
+    def testTypedWordIsNotSuggestedAgain(self) -> None:
+        """Verify a keyword equal to the typed word is left out of the suggestions."""
+
+        names = suggestedNames("x = 1\nin", 2, 2)
+        self.assertNotIn("in", names)
+        self.assertIn("input", names)
+
+    def testUnrepairableCodeFallsBackToWordsInFile(self) -> None:
+        """Verify code with a broken dedent still offers the names written in it."""
+
+        code = (
+            "def f():\n"
+            "    if ready:\n"
+            "      count = 1\n"
+            "     total = 2\n"
+            "to"
+        )
+        self.assertIn("total", suggestedNames(code, 5, 2))
 
     def testInspectUserFunctionBuiltinAndModuleSymbol(self) -> None:
         """Verify Shift+Tab symbol inspection for user def, builtin, and module."""

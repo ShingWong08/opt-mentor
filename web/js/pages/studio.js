@@ -1,7 +1,10 @@
 // Python Live Preview studio: multi-tab editor on one side, the live memory preview on the other.
 // Typing re-traces the program after a short pause; Run without preview lives in the More menu.
 
-import { h, clear, icon, modal, toast, copyToClipboard, downloadText, quickPick, fmtRelativeTime } from "../dom.js";
+import {
+  h, clear, icon, modal, toast, copyToClipboard, downloadText, quickPick, fmtRelativeTime,
+  removeWithExit, withViewTransition,
+} from "../dom.js";
 import { highlightPythonLines } from "../lexer.js";
 import { createPythonEditor } from "../editor.js";
 import { createMemoryVisualizer } from "../visualizer.js";
@@ -46,6 +49,9 @@ const ARROW_LAYOUTS = new Map([
   ["ArrowDown", "below"],
   ["ArrowUp", "above"],
 ]);
+// Phones show one pane at a time, with the view tabs and step controls under the thumb.
+// The width matches the phone rules in app.css.
+const PHONE_LAYOUT = matchMedia("(max-width: 767px)");
 
 /**
  * Create a new blank Python file tab object.
@@ -143,6 +149,10 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
   let busyStatusTimer = null;
   let morePopover = null;
   let mobileTabsPopover = null;
+  // The trace and step last drawn in the memory view: changed values flash only when the user
+  // steps within one run, not when live mode re-runs the code on every edit.
+  let lastDrawnTrace = null;
+  let lastDrawnStep = -1;
   let mobileOutputCollapsed = false;
   let lastMobileOutputCopyText = "";
   let renamingTabId = null;
@@ -241,7 +251,8 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
     clear(studioMoreHost).append(moreBtn);
   }
 
-  // Mobile single-bar file tabs dropdown + Code/Memory/Output/Tests icon switcher inside header
+  // Phone header: the file name opens the file menu; Reload sits on the right beside theme and More.
+  // The Code / Memory / Output / Tests tabs live in the bottom bar (mobileDock).
   const mobileTabButtons = {};
   const mobileTestsBadge = h("span", { class: "tab-badge", hidden: true }, "0");
   const mobileFileNameEl = h("span", { class: "mobile-file-name" }, currentTab().title);
@@ -268,17 +279,25 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
       type: "button",
       class: "mobile-view-tab",
       role: "tab",
-      "aria-label": eachDef.label,
-      title: eachDef.label,
       "aria-selected": String(eachDef.id === state.mobileTab),
       onclick: () => selectMobileTab(eachDef.id),
-    }, icon(eachDef.iconName, 18), eachDef.badge || null);
+    },
+    h("span", { class: "mobile-view-icon" }, icon(eachDef.iconName, 20), eachDef.badge || null),
+    h("span", { class: "mobile-view-label" }, eachDef.label));
     mobileTabButtons[eachDef.id] = tabBtn;
     mobileViewTabs.append(tabBtn);
   }
 
+  const mobileReloadBtn = h("button", {
+    type: "button",
+    class: "bar-icon mobile-reload-btn",
+    "aria-label": "Reload preview",
+    title: "Reload preview",
+    onclick: () => executeTrace(getPreferences().defaultStep, true),
+  }, icon("refresh", 20));
+
   if (mobileStudioHost) {
-    clear(mobileStudioHost).append(mobileFileTrigger, mobileViewTabs);
+    clear(mobileStudioHost).append(mobileFileTrigger, mobileReloadBtn);
   }
 
   // Desktop right-pane segmented tabs (height matches left tab strip)
@@ -453,9 +472,11 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
   const visualizer = createMemoryVisualizer(vizCanvasHost);
   setupSplitResizer(divider, paneEditor, splitEl, () => visualizer.refreshArrows());
 
+  // On a phone the step bar is one row: the first/last buttons, the speed and the button words
+  // drop out (the scrubber reaches both ends), so Play can grow to a full thumb target.
   const btnFirst = h("button", {
     type: "button",
-    class: "btn btn-sm btn-icon",
+    class: "btn btn-sm btn-icon step-end-btn",
     "aria-label": "First step",
     onclick: () => goToStep(0),
   }, icon("stepFirst", 16));
@@ -467,10 +488,10 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
   }, icon("stepPrev", 16));
   const btnPlay = h("button", {
     type: "button",
-    class: "btn btn-tonal btn-sm",
+    class: "btn btn-tonal btn-sm step-play-btn",
     "aria-label": "Play steps",
     onclick: () => togglePlayback(),
-  }, icon("play", 16), "Play");
+  }, icon("play", 16), h("span", { class: "step-btn-label" }, "Play"));
   const btnNext = h("button", {
     type: "button",
     class: "btn btn-sm btn-icon",
@@ -479,7 +500,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
   }, icon("stepNext", 16));
   const btnLast = h("button", {
     type: "button",
-    class: "btn btn-sm btn-icon",
+    class: "btn btn-sm btn-icon step-end-btn",
     "aria-label": "Last step",
     onclick: () => {
       const tab = currentTab();
@@ -490,13 +511,14 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
     type: "button",
     class: "btn btn-sm",
     hidden: true,
+    "aria-label": "Next breakpoint",
     title: "Jump to next breakpoint line",
     onclick: () => jumpToNextBreakpoint(),
-  }, icon("nextBreakpoint", 16), "Breakpoint");
+  }, icon("nextBreakpoint", 16), h("span", { class: "step-btn-label" }, "Breakpoint"));
 
   const speedBtn = h("button", {
     type: "button",
-    class: "btn btn-sm",
+    class: "btn btn-sm step-speed-btn",
     onclick: () => cyclePlaySpeed(),
   }, "1×");
 
@@ -527,7 +549,25 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
 
   rightBody.append(memoryPanel, outputPanel, testsPanel);
 
-  const shell = h("div", { class: "studio-shell" }, splitEl, filePicker, folderPicker);
+  // Phone bottom bar: the step controls (moved here from the memory panel) above the view tabs,
+  // so stepping works from the Code view too. Hidden on wider screens.
+  const mobileDock = h("div", { class: "mobile-dock" }, mobileViewTabs);
+
+  /**
+   * Put the step controls where this screen width wants them: the phone bottom bar, or the
+   * foot of the memory panel. Runs again whenever the width crosses the phone breakpoint.
+   */
+  function placeStepDock() {
+    if (PHONE_LAYOUT.matches) {
+      mobileDock.prepend(stepDock);
+    } else {
+      memoryPanel.append(stepDock);
+    }
+  }
+  placeStepDock();
+  PHONE_LAYOUT.addEventListener("change", placeStepDock);
+
+  const shell = h("div", { class: "studio-shell" }, splitEl, mobileDock, filePicker, folderPicker);
   clear(mainElement).append(shell);
 
   /**
@@ -1125,7 +1165,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
 
       showTraceStatus();
 
-      if (!preserveCodeTabOnMobile && window.innerWidth <= 767) {
+      if (!preserveCodeTabOnMobile && PHONE_LAYOUT.matches) {
         selectMobileTab("memory");
       } else if (!preserveCodeTabOnMobile) {
         selectRightTab("memory");
@@ -1164,7 +1204,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
       } else {
         editor.setErrorLine(null);
       }
-      if (window.innerWidth <= 767) {
+      if (PHONE_LAYOUT.matches) {
         selectMobileTab("output");
       } else {
         selectRightTab("output");
@@ -1482,9 +1522,13 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
 
     renderContextStrip(step, prevStep);
     renderStepAlerts(step);
+    const isStepping = tab.trace === lastDrawnTrace && tab.curStep !== lastDrawnStep;
+    lastDrawnTrace = tab.trace;
+    lastDrawnStep = tab.curStep;
     visualizer.renderStep(step, prevStep, {
       compactMode: activePrefs.compactMode,
       showArrows: activePrefs.showArrows,
+      flashChanges: isStepping,
     });
 
     stepDock.hidden = false;
@@ -1494,7 +1538,10 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
     btnPrev.disabled = tab.curStep <= 0;
     btnNext.disabled = tab.curStep >= tab.trace.length - 1;
     btnLast.disabled = tab.curStep >= tab.trace.length - 1;
-    stepCounter.textContent = `Step ${tab.curStep + 1} of ${tab.trace.length}`;
+    // "Step " drops out on a phone, where the counter shares one row with the scrubber.
+    stepCounter.replaceChildren(
+      h("span", { class: "step-counter-word" }, "Step "),
+      `${tab.curStep + 1} of ${tab.trace.length}`);
     renderScrubberTicks();
 
     if (step.stdout && state.rightTab === "output") {
@@ -1561,7 +1608,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
           type: "button",
           class: "btn btn-sm",
           onclick: () => {
-            if (window.innerWidth <= 767) {
+            if (PHONE_LAYOUT.matches) {
               selectMobileTab("code");
             }
             editor.jumpToLine(step.line);
@@ -1704,7 +1751,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
     state.isPlaying = true;
     btnPlay.setAttribute("aria-label", "Pause steps");
     clear(btnPlay);
-    btnPlay.append(icon("pause", 16), "Pause");
+    btnPlay.append(icon("pause", 16), h("span", { class: "step-btn-label" }, "Pause"));
     scheduleNextPlayTick();
   }
 
@@ -1742,7 +1789,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
     clearTimeout(playTimer);
     btnPlay.setAttribute("aria-label", "Play steps");
     clear(btnPlay);
-    btnPlay.append(icon("play", 16), "Play");
+    btnPlay.append(icon("play", 16), h("span", { class: "step-btn-label" }, "Play"));
   }
 
   /**
@@ -2040,7 +2087,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
       tab.trace = response.trace || [];
       tab.curStep = Math.max(0, tab.trace.length - 1);
       setPreviewStatus("paused", `Test ${index + 1} · ${tab.trace.length} steps`);
-      if (window.innerWidth <= 767) {
+      if (PHONE_LAYOUT.matches) {
         selectMobileTab("memory");
       } else {
         selectRightTab("memory");
@@ -2300,7 +2347,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
    */
   function closeMobileTabsDropdown() {
     if (mobileTabsPopover) {
-      mobileTabsPopover.remove();
+      removeWithExit(mobileTabsPopover);
       mobileTabsPopover = null;
     }
     mobileFileTrigger.setAttribute("aria-expanded", "false");
@@ -2319,7 +2366,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
       return;
     }
     if (morePopover) {
-      morePopover.remove();
+      removeWithExit(morePopover);
       morePopover = null;
     }
 
@@ -2468,7 +2515,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
     if (picked.tabId !== state.activeTabId) {
       await switchTab(picked.tabId);
     }
-    if (window.innerWidth <= 767) {
+    if (PHONE_LAYOUT.matches) {
       selectMobileTab("code");
     }
     editor.jumpToLine(picked.line);
@@ -2483,7 +2530,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
    */
   function toggleMorePopover(anchorEl) {
     if (morePopover) {
-      morePopover.remove();
+      removeWithExit(morePopover);
       morePopover = null;
       return;
     }
@@ -2491,11 +2538,11 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
 
     const tab = currentTab();
     const activePrefs = getPreferences();
-    const isMobileView = window.innerWidth <= 767;
+    const isMobileView = PHONE_LAYOUT.matches;
     const rect = anchorEl.getBoundingClientRect();
     const closeMenu = () => {
       if (morePopover) {
-        morePopover.remove();
+        removeWithExit(morePopover);
         morePopover = null;
       }
     };
@@ -2534,6 +2581,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
         h("a", {
           href: "#/",
           class: "mobile-nav-pill is-current",
+          "aria-current": "page",
           onclick: () => closeMenu(),
         }, "Studio"),
         h("a", {
@@ -2555,10 +2603,10 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
         onchange: () => updatePreferences({ liveMode: liveSwitch.checked }),
       });
 
+      // Reload lives in the phone header, so the sheet only carries the Live switch.
       mobileHeaderNodes.push(
         mobileNavStrip,
         h("label", { class: "popover-row" }, h("span", {}, "Live preview"), liveSwitch),
-        menuAction("refresh", "Refresh preview", () => executeTrace(getPreferences().defaultStep, true)),
         h("div", { class: "popover-divider", role: "separator" }),
       );
     }
@@ -2589,14 +2637,23 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
           toast("Document already clean");
         }
       }, "Ctrl+Shift+F"),
-      menuAction("search", "Find in file…", () => editor.openFindBar(), "Ctrl+F"),
+      menuAction("search", "Find in file…", () => {
+        // The find bar sits on top of the editor, which a phone shows only in the Code view.
+        if (isMobileView) {
+          selectMobileTab("code");
+        }
+        editor.openFindBar();
+      }, "Ctrl+F"),
       menuAction("search", "Find in open tabs…", () => openFindInTabs(), keymapKeys("Ctrl+Alt+F")),
       menuAction("terminal", "Run without preview", () => executeFastRun()),
       h("div", { class: "popover-divider", role: "separator" }),
       menuAction("sliders", "Customize…", openCustomizer, keymapKeys("Ctrl+Shift+Alt+S")),
       menuAction("palette", "Color theme…", () => openThemePicker(), keymapKeys("Ctrl+`")),
-      menuAction("keyboard", "Keyboard shortcuts", () => openShortcutsModal()),
     );
+    // A phone has no keyboard to take shortcuts.
+    if (!isMobileView) {
+      actionList.append(menuAction("keyboard", "Keyboard shortcuts", () => openShortcutsModal()));
+    }
 
     const compactSwitch = h("input", {
       type: "checkbox",
@@ -2679,13 +2736,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
     }
 
     const popoverRoot = document.getElementById("popover-root");
-    const card = h("div", {
-      class: "popover-card",
-      style: {
-        top: `${rect.bottom + 8}px`,
-        right: `${Math.max(8, window.innerWidth - rect.right)}px`,
-      },
-    },
+    const card = h("div", { class: "popover-card" },
     mobileHeaderNodes,
     actionList,
     h("label", { class: "popover-row" }, h("span", {}, "Show values inline"), compactSwitch),
@@ -2693,13 +2744,34 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
     h("div", { class: "popover-row" }, h("span", {}, "Code font size"), fontStepper),
     runtimeNodes);
 
-    clear(popoverRoot).append(card);
-    morePopover = card;
+    if (!isMobileView) {
+      card.style.top = `${rect.bottom + 8}px`;
+      card.style.right = `${Math.max(8, window.innerWidth - rect.right)}px`;
+      clear(popoverRoot).append(card);
+      morePopover = card;
+      return;
+    }
+
+    // On a phone the menu is a sheet from the bottom edge, in reach of the thumb. A tap on the
+    // dimmed page closes it without reaching the control underneath.
+    card.classList.add("is-sheet");
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-label", "More actions");
+    const sheetBackdrop = h("div", {
+      class: "sheet-backdrop",
+      onclick: (event) => {
+        if (event.target === sheetBackdrop) {
+          closeMenu();
+        }
+      },
+    }, card);
+    clear(popoverRoot).append(sheetBackdrop);
+    morePopover = sheetBackdrop;
   }
 
   const closeMoreOnOutside = (event) => {
     if (morePopover && !morePopover.contains(event.target) && !moreBtn.contains(event.target)) {
-      morePopover.remove();
+      removeWithExit(morePopover);
       morePopover = null;
     }
     if (mobileTabsPopover && !mobileTabsPopover.contains(event.target) && !mobileFileTrigger.contains(event.target)) {
@@ -2715,7 +2787,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
     updateLiveButtonUi(nextPrefs.liveMode);
 
     if (nextPrefs.layoutSplit !== previousPrefs.layoutSplit) {
-      applyLayout(nextPrefs.layoutSplit);
+      withViewTransition(() => applyLayout(nextPrefs.layoutSplit));
     }
 
     const tab = currentTab();
@@ -2741,6 +2813,16 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
     const target = event.target;
     const inInput = target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT" || target.tagName === "SELECT");
     const mod = event.ctrlKey || event.metaKey;
+
+    if (event.key === "Escape" && (morePopover || mobileTabsPopover)) {
+      event.preventDefault();
+      if (morePopover) {
+        removeWithExit(morePopover);
+        morePopover = null;
+      }
+      closeMobileTabsDropdown();
+      return;
+    }
 
     if (activePrefs.customKeymap) {
       if (mod && !event.shiftKey && !event.altKey && event.code === "KeyR") {
@@ -2799,7 +2881,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
         switchRelativeTab(1);
         return;
       }
-      if (event.key === "F2" && !mod && !event.altKey && !event.shiftKey && !renamingTabId && !document.querySelector(".modal-backdrop, .quick-pick-backdrop")) {
+      if (event.key === "F2" && !mod && !event.altKey && !event.shiftKey && !renamingTabId && !document.querySelector(":is(.modal-backdrop, .quick-pick-backdrop):not(.is-leaving)")) {
         event.preventDefault();
         startRenameActiveTab();
         return;
@@ -2811,7 +2893,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
       }
       if (mod && event.shiftKey && !event.altKey && event.code === "KeyZ") {
         event.preventDefault();
-        if (window.innerWidth <= 767) {
+        if (PHONE_LAYOUT.matches) {
           selectMobileTab("output");
         } else {
           selectRightTab("output");
@@ -2905,8 +2987,9 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
     unsubscribeStudioPrefs();
     document.removeEventListener("pointerdown", closeMoreOnOutside);
     document.removeEventListener("keydown", onStudioKeydown);
+    PHONE_LAYOUT.removeEventListener("change", placeStepDock);
     if (morePopover) {
-      morePopover.remove();
+      removeWithExit(morePopover);
     }
     closeMobileTabsDropdown();
     if (studioActionsHost) {

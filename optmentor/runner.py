@@ -1,24 +1,23 @@
 """
-Isolated subprocess runner for OPTMentor local Python execution and analysis.
+Runs user code for OPTMentor in isolated subprocesses; static analysis runs in-process.
 """
 
+from functools import cache
+import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import ModuleType
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 TRACER_PATH = ROOT_DIR / "web" / "py" / "tracer.py"
 ANALYZER_PATH = ROOT_DIR / "web" / "py" / "analyzer.py"
 
 # Subprocess timeout long enough for complex traces, short enough to catch infinite loops.
-DEFAULT_TIMEOUT_SECONDS = 6.0
-# Hard ceiling on requested timeout so callers cannot stall the server.
-MAX_TIMEOUT_SECONDS = 15.0
-# Static AST/inspect queries should finish rapidly.
-ANALYZER_TIMEOUT_SECONDS = 3.0
+TIMEOUT_SECONDS = 6.0
 # Cap JSON output from a single child process at 4 MiB.
 MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 
@@ -30,27 +29,20 @@ class ExecutionError(Exception):
 def _invokeScript(
     scriptPath: Path,
     payload: dict,
-
-    timeoutSeconds: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> dict:
     """
     Execute a Python helper script in an isolated child process with JSON stdio.
 
     Parameters:
         Mandatory:
-            - scriptPath (Path): Path to tracer.py or analyzer.py.
+            - scriptPath (Path): Path to tracer.py.
             - payload (dict): JSON-serializable input payload.
-        Optional:
-            - timeoutSeconds (float): Maximum seconds to wait for completion.
-        Default:
-            - timeoutSeconds: DEFAULT_TIMEOUT_SECONDS
     Returns:
         dict: Parsed JSON output from the child process.
     Raises:
         ExecutionError: On timeout, output overflow, non-zero exit, or invalid JSON.
     """
 
-    boundedTimeout = min(max(0.5, float(timeoutSeconds)), MAX_TIMEOUT_SECONDS)
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
@@ -67,12 +59,12 @@ def _invokeScript(
                 errors = "replace",
                 cwd = tempDir,
                 env = env,
-                timeout = boundedTimeout,
+                timeout = TIMEOUT_SECONDS,
                 check = False,
             )
         except subprocess.TimeoutExpired as error:
             raise ExecutionError(
-                f"Execution timed out after {boundedTimeout:.1f} seconds."
+                f"Execution timed out after {TIMEOUT_SECONDS:.1f} seconds."
             ) from error
         except OSError as error:
             raise ExecutionError(f"Could not start Python runner: {error}") from error
@@ -201,16 +193,7 @@ def executeComplete(
         dict: {"suggestions": list[dict]}.
     """
 
-    return _invokeScript(
-        ANALYZER_PATH,
-        {
-            "action": "complete",
-            "code": code,
-            "line": lineNumber,
-            "column": columnOffset,
-        },
-        timeoutSeconds = ANALYZER_TIMEOUT_SECONDS,
-    )
+    return {"suggestions": _loadAnalyzer().completeCode(code, lineNumber, columnOffset)}
 
 
 def executeInspect(
@@ -230,13 +213,23 @@ def executeInspect(
         dict: {"symbol": dict | None}.
     """
 
-    return _invokeScript(
-        ANALYZER_PATH,
-        {
-            "action": "inspect",
-            "code": code,
-            "line": lineNumber,
-            "column": columnOffset,
-        },
-        timeoutSeconds = ANALYZER_TIMEOUT_SECONDS,
-    )
+    return {"symbol": _loadAnalyzer().inspectSymbol(code, lineNumber, columnOffset)}
+
+
+@cache
+def _loadAnalyzer() -> ModuleType:
+    """
+    Load web/py/analyzer.py once, from its file path.
+    It only parses code with ast and reads allow-listed stdlib modules, never runs user code,
+    so it is safe in the server process; a subprocess per keystroke cost ~95 ms on Windows.
+    Loading by path avoids clashing with an installed package named "web".
+
+    Returns:
+        ModuleType: The analyzer module (completeCode, inspectSymbol).
+    """
+
+    spec = importlib.util.spec_from_file_location("optmentor_analyzer", ANALYZER_PATH)
+    analyzer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(analyzer)
+
+    return analyzer

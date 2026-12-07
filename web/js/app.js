@@ -1,8 +1,11 @@
 // Application shell: hash routing, permalink compatibility, theme switching,
 // mobile menu sheet, runtime engine popover, and the keyboard shortcuts sheet.
 
-import { h, clear, icon, modal, toast, copyToClipboard, dismissQuickPick } from "./dom.js";
+import {
+  h, clear, icon, modal, toast, copyToClipboard, dismissQuickPick, removeWithExit, withViewTransition,
+} from "./dom.js";
 import { detectEngine, onEngineStatus, setEngineMode } from "./engine.js";
+import { startEventLog } from "./eventlog.js";
 import {
   getPreferences,
   resolveThemeMode,
@@ -61,6 +64,7 @@ const SHORTCUT_SECTIONS = [
       ["Jump to matching bracket", ["Ctrl+[", "Ctrl+]"]],
       ["Go to definition", ["Ctrl+Q"]],
       ["Suggest completions", ["Ctrl+Space"]],
+      ["Insert the highlighted suggestion (Enter starts a new line)", ["Tab"]],
     ],
   },
   {
@@ -81,6 +85,13 @@ const SHORTCUT_SECTIONS = [
       ["Reset zoom", ["Ctrl+0"]],
       ["Color theme", ["Ctrl+`"]],
       ["Customize", ["Ctrl+Shift+Alt+S"]],
+    ],
+  },
+  {
+    heading: "Event log (always on)",
+    rows: [
+      ["Mark a bug, with the current code", ["Ctrl+Alt+B"]],
+      ["Download the event log", ["Ctrl+Alt+L"]],
     ],
   },
 ];
@@ -154,11 +165,7 @@ function toggleTheme() {
     nextTheme = "light";
   }
 
-  if (!document.startViewTransition || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-    updatePreferences({ themeMode: nextTheme });
-    return;
-  }
-  document.startViewTransition(() => updatePreferences({ themeMode: nextTheme }));
+  withViewTransition(() => updatePreferences({ themeMode: nextTheme }));
 }
 
 /**
@@ -335,9 +342,7 @@ function renderKeyCombos(combos, separator) {
  */
 function toggleEnginePopover() {
   if (enginePopover) {
-    enginePopover.remove();
-    enginePopover = null;
-    enginePill.setAttribute("aria-expanded", "false");
+    closeEnginePopover();
     return;
   }
 
@@ -421,6 +426,16 @@ function toggleEnginePopover() {
   enginePill.setAttribute("aria-expanded", "true");
 }
 
+/**
+ * Close the engine popover: stop its status updates and let it shrink back into the pill.
+ */
+function closeEnginePopover() {
+  enginePopover._unsub();
+  removeWithExit(enginePopover);
+  enginePopover = null;
+  enginePill.setAttribute("aria-expanded", "false");
+}
+
 onEngineStatus((status) => {
   if (status.mode === "local") {
     enginePill.dataset.state = "local";
@@ -486,12 +501,7 @@ siteBar.addEventListener("click", (event) => {
 
 document.addEventListener("pointerdown", (event) => {
   if (enginePopover && !enginePopover.contains(event.target) && !enginePill.contains(event.target)) {
-    if (enginePopover._unsub) {
-      enginePopover._unsub();
-    }
-    enginePopover.remove();
-    enginePopover = null;
-    enginePill.setAttribute("aria-expanded", "false");
+    closeEnginePopover();
   }
 });
 
@@ -548,6 +558,8 @@ document.addEventListener("keydown", (event) => {
 });
 
 window.addEventListener("hashchange", route);
+
+startEventLog();
 
 (async () => {
   await detectEngine();

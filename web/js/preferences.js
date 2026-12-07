@@ -2,7 +2,7 @@
 // palettes, interface and code fonts, editor typography, preview position, and Live Preview
 // behaviour. Also owns the Customize drawer and the Ctrl+` theme quick pick.
 
-import { downloadText, h, icon, quickPick, toast } from "./dom.js";
+import { downloadText, h, icon, quickPick, removeWithExit, toast } from "./dom.js";
 
 const PREFS_STORAGE_KEY = "optmentor_prefs_v3";
 const PREV_PREFS_STORAGE_KEY = "optmentor_prefs_v2";
@@ -1285,7 +1285,7 @@ export function openCustomizerDrawer(options = {}) {
   drawerCleanup = () => {
     document.removeEventListener("keydown", onKeyDown);
     unsubscribe();
-    backdrop.remove();
+    removeWithExit(backdrop);
     if (previousFocus && typeof previousFocus.focus === "function") {
       previousFocus.focus();
     }

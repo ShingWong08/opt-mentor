@@ -56,9 +56,15 @@ MAX_SUGGESTIONS = 40
 # Maximum docstring lines displayed in the inline symbol help popover.
 MAX_DOC_LINES = 18
 
+# Lines replaced by "pass" before half-typed code counts as unparseable: the cursor line, then the
+# lines the SyntaxErrors point at (an empty block, an unclosed bracket).
+MAX_PARSE_REPAIRS = 3
+
 DOT_CONTEXT_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*([A-Za-z0-9_]*)$")
 BARE_CONTEXT_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)$")
 IDENT_CHAR_RE = re.compile(r"[A-Za-z0-9_]")
+IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+INDENT_RE = re.compile(r"[ \t]*")
 
 
 def _parseSafeAst(
@@ -66,30 +72,63 @@ def _parseSafeAst(
     lineNumber: int,
 ) -> ast.Module | None:
     """
-    Parse code into an AST, blanking out the active incomplete line if needed.
+    Parse code into an AST, repairing the lines a half-typed program breaks.
+    Replaces the cursor line, then each line a SyntaxError points at, with "pass" at the same
+    indentation, so "if inde" inside a loop does not hide every name in the file.
 
     Parameters:
         Mandatory:
             - code (str): Full Python source code.
             - lineNumber (int): 1-based cursor line number.
     Returns:
-        ast.Module | None: Parsed AST or None when unrecoverable.
+        ast.Module | None: Parsed AST, or None when MAX_PARSE_REPAIRS patches are not enough.
     """
 
     try:
         return ast.parse(code)
     except SyntaxError:
-        lines = code.splitlines()
-        zeroIndex = lineNumber - 1
-        if 0 <= zeroIndex < len(lines):
-            patched = list(lines)
-            patched[zeroIndex] = ""
-            try:
-                return ast.parse("\n".join(patched))
-            except SyntaxError:
+        pass
+
+    lines = code.split("\n")
+    patchedLineNumbers: set[int] = set()
+    nextLineNumber = lineNumber
+    for _ in range(MAX_PARSE_REPAIRS):
+        if nextLineNumber in patchedLineNumbers or not 1 <= nextLineNumber <= len(lines):
+            return None
+        lineIndex = nextLineNumber - 1
+        indent = INDENT_RE.match(lines[lineIndex]).group(0)
+        lines[lineIndex] = f"{indent}pass"
+        patchedLineNumbers.add(nextLineNumber)
+        try:
+            return ast.parse("\n".join(lines))
+        except SyntaxError as error:
+            if error.lineno is None:
                 return None
+            nextLineNumber = error.lineno
 
     return None
+
+
+def _collectWordNames(code: str) -> dict[str, str]:
+    """
+    List the identifier-like words in code that cannot be parsed even after repair, so the
+    file's own names are still offered. Words in strings and comments are included: it is a
+    fallback, not analysis.
+
+    Parameters:
+        Mandatory:
+            - code (str): Full Python source code.
+    Returns:
+        dict[str, str]: {word: "variable"} in first-seen order, without keywords and builtins.
+    """
+
+    names: dict[str, str] = {}
+    for eachWord in IDENTIFIER_RE.findall(code):
+        if keyword.iskeyword(eachWord) or hasattr(builtins, eachWord):
+            continue
+        names.setdefault(eachWord, "variable")
+
+    return names
 
 
 def _inferTypeFromExpr(
@@ -223,9 +262,15 @@ def _collectSymbols(tree: ast.Module | None) -> dict:
                 inferred = _inferTypeFromExpr(eachNode.value, classes)
                 if inferred is not None:
                     varTypes[targetName] = inferred
-        elif isinstance(eachNode, ast.For) and isinstance(eachNode.target, ast.Name):
-            if eachNode.target.id not in allNames:
-                allNames[eachNode.target.id] = "variable"
+        elif isinstance(eachNode, ast.Name) and isinstance(eachNode.ctx, ast.Store):
+            # Every other binding: loop targets (also "for index, value in ..."), with/as,
+            # walrus, comprehension variables and augmented assignments.
+            allNames.setdefault(eachNode.id, "variable")
+        elif isinstance(eachNode, ast.arg):
+            # Keyword-only, *args, **kwargs and lambda parameters; positional ones are above.
+            allNames.setdefault(eachNode.arg, "param")
+        elif isinstance(eachNode, ast.ExceptHandler) and eachNode.name:
+            allNames.setdefault(eachNode.name, "variable")
 
     return {
         "functions": functions,
@@ -348,6 +393,8 @@ def completeCode(
 
     tree = _parseSafeAst(code, lineNumber)
     symbols = _collectSymbols(tree)
+    if tree is None:
+        symbols["names"] = _collectWordNames(code)
 
     dotMatch = DOT_CONTEXT_RE.search(lineText)
     if dotMatch is not None:
@@ -363,10 +410,11 @@ def completeCode(
 
     lowerPrefix = prefix.lower()
     suggestions: list[dict] = []
-    seen: set[str] = set()
+    # A candidate equal to the typed word would insert nothing and only sit in the way.
+    seen: set[str] = {prefix}
 
     for eachName, eachKind in symbols["names"].items():
-        if eachName.lower().startswith(lowerPrefix) and eachName != prefix:
+        if eachName.lower().startswith(lowerPrefix) and eachName not in seen:
             seen.add(eachName)
             suggestions.append({
                 "name": eachName,

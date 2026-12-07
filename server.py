@@ -15,8 +15,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import platform
+import re
 import socket
 import sys
+import threading
 import traceback
 from urllib.parse import urlsplit
 import webbrowser
@@ -34,6 +36,12 @@ PORT_TRIES = 20
 # Upper bound for JSON request payloads (2 MB).
 MAX_BODY_BYTES = 2 * 1024 * 1024
 WEB_FOLDER = (Path(__file__).resolve().parent / "web").resolve()
+# Browser debug event logs, one JSON-lines file per page session, next to the snippet database.
+EVENT_LOG_FOLDER = store.DATA_DIR / "eventlog"
+# The browser picks the session id and it becomes a file name, so only these characters pass.
+SESSION_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
+# Request threads append to the same session file; one writer at a time keeps lines whole.
+EVENT_LOG_LOCK = threading.Lock()
 
 # Explicit MIME types so Windows registry quirks cannot break ES modules.
 CONTENT_TYPES = {
@@ -64,6 +72,42 @@ def detectLanAddress() -> str | None:
     return None
 
 
+def appendEventLog(
+    eventLogFolder: Path,
+    sessionId: str,
+    entries: object,
+) -> dict:
+    """
+    Append browser debug events to <eventLogFolder>/<sessionId>.jsonl, one JSON object per line.
+
+    Parameters:
+        Mandatory:
+            - eventLogFolder (Path): Folder holding the log files; created when missing.
+            - sessionId (str): Page session id, e.g. "20261207-153012-k3f9".
+            - entries (object): The events sent by web/js/eventlog.js; must be a list.
+    Returns:
+        dict: {"written": number of lines appended}.
+    Raises:
+        Invalid: The session id is not a safe file name, or entries is not a list.
+    """
+
+    if not SESSION_ID_PATTERN.fullmatch(sessionId):
+        raise Invalid("Event log session id must be 1-64 letters, digits, '-' or '_'.")
+    if not isinstance(entries, list):
+        raise Invalid("Event log entries must be a list.")
+
+    lines: list[str] = []
+    for eachEntry in entries:
+        lines.append(json.dumps(eachEntry, ensure_ascii = False) + "\n")
+
+    eventLogFolder.mkdir(parents = True, exist_ok = True)
+    logPath = eventLogFolder / f"{sessionId}.jsonl"
+    with EVENT_LOG_LOCK, logPath.open("a", encoding = "utf-8") as logFile:
+        logFile.writelines(lines)
+
+    return {"written": len(lines)}
+
+
 class MentorServer(ThreadingHTTPServer):
     """
     Multi-threaded HTTP server hosting the OPTMentor frontend and Python API.
@@ -78,6 +122,7 @@ class MentorServer(ThreadingHTTPServer):
         port: int,
 
         snippetStore: store.SnippetStore | None = None,
+        eventLogFolder: Path = EVENT_LOG_FOLDER,
     ) -> None:
         """
         Bind the HTTP server on host:port and attach the snippet repository.
@@ -88,8 +133,10 @@ class MentorServer(ThreadingHTTPServer):
                 - port (int): TCP port number.
             Optional:
                 - snippetStore (SnippetStore | None): Backing store instance.
+                - eventLogFolder (Path): Where browser debug event logs are written.
             Default:
                 - snippetStore: None (uses defaultStore())
+                - eventLogFolder: EVENT_LOG_FOLDER (data/eventlog)
         """
 
         super().__init__((host, port), RequestHandler)
@@ -97,6 +144,7 @@ class MentorServer(ThreadingHTTPServer):
             self.snippetStore = store.defaultStore()
         else:
             self.snippetStore = snippetStore
+        self.eventLogFolder = eventLogFolder
 
         portSuffix = ""
         if port != 80:
@@ -279,6 +327,13 @@ class RequestHandler(BaseHTTPRequestHandler):
                 int(body.get("column", 0)),
             )
 
+        if path == "/api/eventlog" and self.command == "POST":
+            return HTTPStatus.OK, appendEventLog(
+                self.server.eventLogFolder,  # type: ignore[attr-defined]
+                str(body.get("session", "")),
+                body.get("entries"),
+            )
+
         if path == "/api/snippets":
             if self.command == "GET":
                 return HTTPStatus.OK, {"snippets": snippetStore.listSnippets()}
@@ -428,6 +483,7 @@ def main() -> None:
     if server.lanUrl:
         print(f"    Phone  {server.lanUrl}")
     print(f"    Data   {store.DB_PATH}")
+    print(f"    Log    {EVENT_LOG_FOLDER}")
     print("    Stop   press Ctrl+C")
     if server.server_port != args.port:
         print()
