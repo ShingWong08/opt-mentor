@@ -81,7 +81,7 @@
   --shadow-float: 0 0 0 1px light-dark(rgb(22 28 26 / 0.08), rgb(227 226 218 / 0.08)), 0 22px 46px -24px light-dark(rgb(22 28 26 / 0.4), rgb(0 0 0 / 0.7));
   --shadow-modal: 0 0 0 1px light-dark(rgb(22 28 26 / 0.08), rgb(227 226 218 / 0.08)), 0 28px 56px -28px light-dark(rgb(22 28 26 / 0.45), rgb(0 0 0 / 0.75));
 
-  --font-ui: "Google Sans Flex", "Google Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-ui: "Google Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-code: "JetBrains Mono", "Cascadia Code", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 
   --r-sm: 8px;
@@ -728,7 +728,6 @@ body[data-mode="studio"] .site-foot { display: none; }
   color: var(--ink-2); font: 500 0.84rem/1 var(--font-ui);
   cursor: pointer; white-space: nowrap; user-select: none; -webkit-tap-highlight-color: transparent;
   transition: background-color 140ms var(--ease), color 140ms var(--ease);
-  animation: fade-in 180ms var(--ease) both;
 }
 .file-tab:not(.is-active)::after {
   content: ""; position: absolute; right: 0; top: 50%; width: 1px; height: 16px;
@@ -767,7 +766,7 @@ body[data-mode="studio"] .site-foot { display: none; }
   width: 20px; height: 20px; padding: 0; border: 0; border-radius: 50%;
   background: transparent; color: var(--ink-3); cursor: pointer;
   -webkit-tap-highlight-color: transparent;
-  transition: background-color 140ms var(--ease), color 140ms var(--ease);
+  transition: background-color 140ms var(--ease), color 140ms var(--ease), transform 100ms var(--ease);
 }
 .file-tab-close:hover { background: var(--track-strong); color: var(--ink); }
 .tab-add-btn {
@@ -776,7 +775,7 @@ body[data-mode="studio"] .site-foot { display: none; }
   border: 0; border-radius: 50%;
   background: transparent; color: var(--ink-2); cursor: pointer;
   -webkit-tap-highlight-color: transparent;
-  transition: background-color 140ms var(--ease), color 140ms var(--ease);
+  transition: background-color 140ms var(--ease), color 140ms var(--ease), transform 100ms var(--ease);
 }
 .tab-add-btn:hover { background: var(--track); color: var(--ink); }
 
@@ -897,13 +896,11 @@ html.is-split-resizing * {
   display: inline-flex; align-items: center; gap: 7px;
   min-height: 32px; padding: 0 13px; border: 0; border-radius: var(--r-sm);
   background: transparent; color: var(--ink-2); font: 500 0.875rem/1 var(--font-ui); cursor: pointer;
-  transition: background-color var(--dur) var(--ease), color var(--dur) var(--ease), transform 100ms var(--ease);
+  transition: color var(--dur) var(--ease), transform 100ms var(--ease);
 }
 .seg-tab:hover { color: var(--ink); }
-.seg-tab[aria-selected="true"] {
-  background: light-dark(#ffffff, var(--surface-3)); color: var(--ink);
-  box-shadow: light-dark(0 1px 2px rgb(22 28 26 / 0.14), 0 1px 2px rgb(0 0 0 / 0.3));
-}
+/* The white pill behind the selected tab is its ::before (see the motion section). */
+.seg-tab[aria-selected="true"] { color: var(--ink); }
 
 .preview-status {
   display: inline-flex; align-items: center; gap: 8px; min-width: 0;
@@ -927,15 +924,23 @@ html.is-split-resizing * {
   background: var(--editor-bg);
 }
 
+/* Two rows on one grid, find box and replace box over each other with their buttons beside. */
 .find-bar {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 6px;
   padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--surface);
 }
-.find-bar input {
-  flex: 1 1 140px; width: auto; min-height: 30px; padding: 4px 8px;
-  font-family: var(--font-code); font-size: 0.8125rem;
+.find-replace-row { display: contents; }
+.find-controls { display: flex; align-items: center; gap: 6px; min-height: 30px; }
+/* Textareas, so a search can hold a line break (Shift+Enter); editor.js adds a row per line. */
+.find-bar .find-field {
+  width: 100%; min-height: 30px; padding: 4px 8px; resize: none;
+  font-family: var(--font-code); font-size: 0.8125rem; line-height: 1.5;
+  white-space: pre; overflow: hidden auto;
 }
-.find-count { color: var(--ink-3); font-size: 0.75rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.find-count {
+  min-width: 4.5em; text-align: right;
+  color: var(--ink-3); font-size: 0.75rem; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
 
 /* Preview position: the DOM is always editor, divider, preview; flex direction moves the preview. */
 .studio-split[data-layout="left"] { flex-direction: row-reverse; }
@@ -1038,16 +1043,26 @@ html.is-split-resizing * {
 .code-editor textarea:focus { border: 0; box-shadow: none; }
 .code-editor textarea::selection { background: var(--code-selection); color: transparent; }
 .code-editor pre.hl { z-index: 1; overflow: hidden; background: none; color: var(--ink); pointer-events: none; }
-.code-editor.has-box-selection textarea { caret-color: transparent; }
-.code-editor.has-box-selection textarea::selection { background: transparent; }
-.code-editor.is-box-dragging textarea { cursor: crosshair; }
-.box-selection-layer { position: absolute; inset: 0; z-index: 1; pointer-events: none; overflow: hidden; }
-.box-sel-rect { position: absolute; border-radius: 2px; background: var(--code-selection); }
-.box-sel-caret {
-  position: absolute; width: 2px; background: var(--accent);
-  animation: box-caret-blink 1.05s steps(1, end) infinite;
+/* Several carets: the layer draws them all, so the textarea's own caret and selection hide. */
+.code-editor.has-multi-cursor textarea { caret-color: transparent; }
+.code-editor.has-multi-cursor textarea::selection { background: transparent; }
+.code-editor.is-column-dragging textarea { cursor: crosshair; }
+.cursor-layer { position: absolute; inset: 0; z-index: 1; pointer-events: none; overflow: hidden; }
+/* Find matches sit under the code text; the selected match is stronger and outlined. */
+.find-layer { position: absolute; inset: 0; z-index: 1; pointer-events: none; overflow: hidden; }
+.find-match { position: absolute; border-radius: 2px; background: var(--yellow-soft); }
+.find-match.is-active {
+  background: color-mix(in srgb, var(--yellow) 55%, transparent);
+  box-shadow: inset 0 0 0 1px var(--yellow-edge);
 }
-@keyframes box-caret-blink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
+.multi-sel { position: absolute; border-radius: 2px; background: var(--code-selection); }
+/* Redrawn on every move, so the blink restarts and a moving caret stays visible. */
+.multi-caret {
+  position: absolute; width: 2px !important; margin-left: -1px; background: var(--accent);
+  animation: caret-blink 1.05s steps(1, end) infinite;
+}
+.code-editor:not(.focus) .multi-caret { visibility: hidden; }
+@keyframes caret-blink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
 
 /* Syntax classes */
 .tok-kw { color: var(--tok-kw); font-weight: 500; }
@@ -1148,11 +1163,12 @@ html.is-split-resizing * {
 }
 .mobile-view-icon {
   position: relative; display: grid; place-items: center; width: 56px; height: 30px; border-radius: 999px;
-  transition: background-color var(--dur) var(--ease), transform 100ms var(--ease);
+  transition: transform 100ms var(--ease);
 }
 .mobile-view-tab:active .mobile-view-icon { transform: scale(0.94); }
 .mobile-view-tab[aria-selected="true"] { color: var(--ink); }
-.mobile-view-tab[aria-selected="true"] .mobile-view-icon { background: var(--accent-soft); color: var(--accent); }
+/* The tinted pill behind the selected icon is its ::before (see the motion section). */
+.mobile-view-tab[aria-selected="true"] .mobile-view-icon { color: var(--accent); }
 .mobile-view-label { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mobile-view-icon .tab-badge {
   position: absolute; top: -3px; right: 6px; min-width: 17px; height: 17px; margin: 0; padding: 0 4px;
@@ -1722,12 +1738,10 @@ html.is-split-resizing * {
   min-height: 30px; padding: 0 8px; border: 0; border-radius: var(--r-sm);
   background: transparent; color: var(--ink-2); font: 500 0.8125rem/1 var(--font-ui);
   cursor: pointer; white-space: nowrap;
-  transition: background-color var(--dur) var(--ease), color var(--dur) var(--ease), box-shadow var(--dur) var(--ease), transform 100ms var(--ease);
+  transition: color var(--dur) var(--ease), transform 100ms var(--ease);
 }
-.seg-control-btn[aria-pressed="true"] {
-  background: light-dark(#ffffff, var(--surface-3)); color: var(--ink); font-weight: 600;
-  box-shadow: light-dark(0 1px 3px rgb(22 28 26 / 0.16), 0 1px 2px rgb(0 0 0 / 0.35)), inset 0 0 0 1px light-dark(rgb(22 28 26 / 0.12), rgb(227 226 218 / 0.14));
-}
+/* The pill behind the pressed option is its ::before (see the motion section). */
+.seg-control-btn[aria-pressed="true"] { color: var(--ink); font-weight: 600; }
 .swatch-sections { display: grid; gap: 10px; }
 .swatch-group-label {
   margin-top: 2px; color: var(--ink-3); font-size: 0.75rem; font-weight: 500;
@@ -1853,6 +1867,53 @@ html.is-split-resizing * {
 
 /* Small controls answer a press the moment the pointer goes down, as the buttons do. */
 .seg-tab:active, .seg-control-btn:active, .swatch-btn:active { transform: scale(0.96); }
+.tab-add-btn:active, .file-tab-close:active { transform: scale(0.88); }
+
+/* File tabs open and close like a browser's: studio.js widens a new tab from nothing and narrows a
+   closing one away. The label waits until the tab has room for it and leaves before the tab
+   narrows past it, so it never spills over the neighbours. */
+.file-tab > * { animation: fade-in 180ms 40ms var(--ease-out) backwards; }
+.file-tab.is-leaving { overflow: hidden; }
+.file-tab.is-leaving > * { animation: fade-out 90ms var(--ease-in) forwards; }
+
+/* Segmented controls: the selected option's pill is its ::before, so glideSelection() in dom.js can
+   slide it over from the option chosen before. Every label sits a layer above every pill, so the
+   pill passes under the labels it crosses. Not z-index: -1 on the pill: Chrome loses a negative
+   layer that is animating and the pill would vanish mid-slide. */
+.seg-tabs, .seg-control { isolation: isolate; }
+.seg-tab, .seg-control-btn { position: relative; }
+.seg-tab > *, .seg-control-btn > * { position: relative; z-index: 1; }
+.seg-tab::before, .seg-control-btn::before {
+  content: ""; position: absolute; inset: 0;
+  border-radius: inherit; background: light-dark(#ffffff, var(--surface-3));
+  opacity: 0; transform-origin: left center;
+}
+.seg-tab[aria-selected="true"]::before {
+  opacity: 1; box-shadow: light-dark(0 1px 2px rgb(22 28 26 / 0.14), 0 1px 2px rgb(0 0 0 / 0.3));
+}
+.seg-control-btn[aria-pressed="true"]::before {
+  opacity: 1;
+  box-shadow: light-dark(0 1px 3px rgb(22 28 26 / 0.16), 0 1px 2px rgb(0 0 0 / 0.35)), inset 0 0 0 1px light-dark(rgb(22 28 26 / 0.12), rgb(227 226 218 / 0.14));
+}
+
+/* Phone view tabs: as Material 3's active indicator, the pill widens out from the icon's centre
+   when its view is chosen and narrows back when another is. The icon after it paints on top. */
+.mobile-view-icon > .icon { position: relative; }
+.mobile-view-icon::before {
+  content: ""; position: absolute; inset: 0;
+  border-radius: inherit; background: var(--accent-soft);
+  opacity: 0; transform: scaleX(0.4);
+  transition: opacity var(--dur) var(--ease), transform 260ms var(--ease-out);
+}
+.mobile-view-tab[aria-selected="true"] .mobile-view-icon::before { opacity: 1; transform: none; }
+
+/* The find bar unrolls down from the tab row when it opens, out of the editor's top edge. */
+.find-bar { animation: find-in 160ms var(--ease-out); }
+
+/* A frame or object made by the step just taken grows in, so a call or a new list is easy to spot.
+   Only shrunk, never moved, so it cannot reach past the canvas and flash its scrollbars. */
+.viz-canvas.is-stepping .frame-card.is-new { transform-origin: top center; animation: pop-in 240ms var(--ease-out); }
+.viz-canvas.is-stepping .heap-card.is-new { transform-origin: left center; animation: pop-in 240ms var(--ease-out); }
 
 /* Pages: each route replaces main's children, so the new page settles in by itself.
    Studio only fades: a moving ancestor would shift the editor and the memory arrows. */
@@ -1887,6 +1948,8 @@ body[data-mode="page"] main > * { animation: page-in 280ms var(--ease-out); }
 /* Popovers grow out of the control that opened them: each sets transform-origin on that side. */
 @keyframes pop-in { from { opacity: 0; transform: scale(0.96); } }
 @keyframes pop-out { to { opacity: 0; transform: scale(0.96); } }
+/* Ends on inset(0), not the default none: a clip can only be tweened into another shape. */
+@keyframes find-in { from { opacity: 0; clip-path: inset(0 0 100% 0); } to { clip-path: inset(0); } }
 @keyframes value-flash { from { background-color: color-mix(in srgb, var(--yellow) 45%, transparent); } }
 @keyframes spin { to { transform: rotate(360deg); } }
 
@@ -2080,5 +2143,9 @@ body[data-mode="page"] main > * { animation: page-in 280ms var(--ease-out); }
 @media (forced-colors: active) {
   .btn, .frame-card, .heap-card, .example-card, .library-row, .step-dock, .engine-pill {
     border: 1px solid CanvasText;
+  }
+  /* System colours drop the pills' fill, so an outline marks the chosen option instead. */
+  .seg-tab[aria-selected="true"]::before, .seg-control-btn[aria-pressed="true"]::before {
+    border: 2px solid Highlight;
   }
 }

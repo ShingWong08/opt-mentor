@@ -56,6 +56,13 @@ const SHORTCUT_SECTIONS = [
   {
     heading: "Editing",
     rows: [
+      ["Undo / redo", ["Ctrl+Z", "Ctrl+Y"], "/"],
+      ["Add or remove a caret", ["Alt+click"]],
+      ["Column selection (with Shift, it starts at the current caret)", ["Alt+drag", "Shift+Alt+drag", "Middle drag"]],
+      ["Column selection with the keyboard", ["Shift+Alt+Arrows"]],
+      ["Add a caret above / below", ["Ctrl+Alt+Up", "Ctrl+Alt+Down"], "/"],
+      ["Caret at the end of each selected line", ["Shift+Alt+I"]],
+      ["Back to one caret", ["Esc"]],
       ["Format document", ["Ctrl+Shift+F"]],
       ["Toggle comment", ["Ctrl+/"]],
       ["Delete line", ["Ctrl+J"]],
@@ -71,7 +78,10 @@ const SHORTCUT_SECTIONS = [
     heading: "Find",
     rows: [
       ["Find in file", ["Ctrl+F"]],
+      ["Replace in file", ["Ctrl+H"]],
       ["Next / previous match", ["F3", "Shift+F3"], "/"],
+      ["Line break in the find or replace box", ["Shift+Enter"]],
+      ["Replace all (in the replace box)", ["Ctrl+Alt+Enter"]],
       ["Find in open tabs", ["Ctrl+Alt+F"]],
     ],
   },

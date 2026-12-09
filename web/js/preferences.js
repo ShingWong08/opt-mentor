@@ -2,7 +2,7 @@
 // palettes, interface and code fonts, editor typography, preview position, and Live Preview
 // behaviour. Also owns the Customize drawer and the Ctrl+` theme quick pick.
 
-import { downloadText, h, icon, quickPick, removeWithExit, toast } from "./dom.js";
+import { downloadText, glideSelection, h, icon, quickPick, removeWithExit, toast, withViewTransition } from "./dom.js";
 
 const PREFS_STORAGE_KEY = "optmentor_prefs_v3";
 const PREV_PREFS_STORAGE_KEY = "optmentor_prefs_v2";
@@ -22,7 +22,7 @@ const CUSTOM_UI_FAMILY = "OPTMentorCustomUI";
 const UI_SCALE_MIN = 0.8;
 const UI_SCALE_MAX = 1.25;
 const UI_SCALE_STEP = 0.05;
-// Fonts other than JetBrains Mono and Google Sans Flex (linked in index.html) load on first use.
+// Fonts other than JetBrains Mono and Google Sans (linked in index.html) load on first use.
 const GOOGLE_FONTS_CSS = "https://fonts.googleapis.com/css2?display=swap&family=";
 // Accents brighter than this need dark text on filled buttons to keep 4.5:1 contrast.
 const BRIGHT_ACCENT_LUMINANCE = 0.36;
@@ -73,19 +73,19 @@ const RADIUS_STYLES = [
 ];
 
 const UI_FONTS = [
-  { id: "flex", label: "Google Sans Flex", googleFamily: "", stack: '"Google Sans Flex", "Google Sans", system-ui, -apple-system, "Segoe UI", sans-serif' },
+  { id: "googlesans", label: "Google Sans", googleFamily: "", stack: '"Google Sans", system-ui, -apple-system, "Segoe UI", sans-serif' },
   { id: "poppins", label: "Poppins", googleFamily: "Poppins:wght@300;400;500;600;700", stack: '"Poppins", system-ui, -apple-system, "Segoe UI", sans-serif' },
   { id: "inter", label: "Inter", googleFamily: "Inter:wght@300..700", stack: '"Inter", system-ui, -apple-system, "Segoe UI", sans-serif' },
   { id: "jakarta", label: "Plus Jakarta Sans", googleFamily: "Plus+Jakarta+Sans:wght@400..700", stack: '"Plus Jakarta Sans", system-ui, -apple-system, "Segoe UI", sans-serif' },
   { id: "dmsans", label: "DM Sans", googleFamily: "DM+Sans:opsz,wght@9..40,400..700", stack: '"DM Sans", system-ui, -apple-system, "Segoe UI", sans-serif' },
   { id: "system", label: "System UI", googleFamily: "", stack: 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif' },
-  { id: "custom", label: "Upload by your own", googleFamily: "", stack: `"${CUSTOM_UI_FAMILY}", "Google Sans Flex", system-ui, sans-serif` },
+  { id: "custom", label: "Upload by your own", googleFamily: "", stack: `"${CUSTOM_UI_FAMILY}", "Google Sans", system-ui, sans-serif` },
 ];
 
 const CODE_FONTS = [
   { id: "jetbrains", label: "JetBrains Mono", googleFamily: "", stack: '"JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace' },
   { id: "cascadia", label: "Cascadia Code", googleFamily: "Cascadia+Code:wght@200..700", stack: '"Cascadia Code", "Cascadia Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace' },
-  { id: "flex", label: "Google Sans Flex", googleFamily: "", stack: '"Google Sans Flex", "Google Sans", system-ui, -apple-system, "Segoe UI", sans-serif' },
+  { id: "googlesanscode", label: "Google Sans Code", googleFamily: "Google+Sans+Code:wght@300..800", stack: '"Google Sans Code", ui-monospace, "SF Mono", Menlo, Consolas, monospace' },
   { id: "custom", label: "Upload by your own", googleFamily: "", stack: `"${CUSTOM_CODE_FAMILY}", "JetBrains Mono", ui-monospace, monospace` },
 ];
 
@@ -137,7 +137,7 @@ const DEFAULT_PREFS = {
   customAccent: "",
   syntaxTheme: "default",
   radius: "soft",
-  uiFont: "flex",
+  uiFont: "googlesans",
   uiScale: 1,
   fontFamily: "jetbrains",
   fontSize: 16,
@@ -161,6 +161,10 @@ const DEFAULT_PREFS = {
 
 // Older saves stored the split as an orientation; map it onto the preview position.
 const LEGACY_LAYOUTS = { horizontal: "right", vertical: "below" };
+// Google Sans Flex was both fonts' "flex" choice. The interface now uses Google Sans; code gets
+// its monospaced sibling, Google Sans Code, since a proportional font cannot line code up.
+const LEGACY_UI_FONTS = new Map([["flex", "googlesans"]]);
+const LEGACY_CODE_FONTS = new Map([["flex", "googlesanscode"]]);
 
 const listeners = new Set();
 const loadedFontFamilies = new Set();
@@ -240,6 +244,12 @@ function normalizePreferences(raw) {
 
   if (LEGACY_LAYOUTS[merged.layoutSplit]) {
     merged.layoutSplit = LEGACY_LAYOUTS[merged.layoutSplit];
+  }
+  if (LEGACY_UI_FONTS.has(merged.uiFont)) {
+    merged.uiFont = LEGACY_UI_FONTS.get(merged.uiFont);
+  }
+  if (LEGACY_CODE_FONTS.has(merged.fontFamily)) {
+    merged.fontFamily = LEGACY_CODE_FONTS.get(merged.fontFamily);
   }
 
   merged.themeMode = pickAllowed(THEME_MODES, merged.themeMode, DEFAULT_PREFS.themeMode);
@@ -679,9 +689,9 @@ async function removeCustomFont(slot) {
     }
   }
   if (slot === "ui") {
-    updatePreferences({ uiFont: "flex", customUiFontName: "" });
+    updatePreferences({ uiFont: DEFAULT_PREFS.uiFont, customUiFontName: "" });
   } else {
-    updatePreferences({ fontFamily: "jetbrains", customCodeFontName: "" });
+    updatePreferences({ fontFamily: DEFAULT_PREFS.fontFamily, customCodeFontName: "" });
   }
 }
 
@@ -1307,7 +1317,8 @@ function buildField(label, control) {
 }
 
 /**
- * Build a segmented control whose buttons set one preference.
+ * Build a segmented control whose buttons set one preference. The selection pill slides to each
+ * new choice, and a light / dark switch cross-fades the page as the toolbar's theme button does.
  *
  * Parameters:
  *     Mandatory:
@@ -1331,15 +1342,32 @@ function buildSegmented(prefKey, options, ariaLabel, syncers) {
       type: "button",
       class: "seg-control-btn",
       "aria-pressed": "false",
-      onclick: () => updatePreferences({ [prefKey]: eachOption.id }),
-    }, iconNode, eachOption.label);
+      onclick: () => {
+        const patch = { [prefKey]: eachOption.id };
+        // Every colour on the page changes at once; a cross-fade keeps the jump in brightness soft.
+        if (prefKey === "themeMode") {
+          withViewTransition(() => updatePreferences(patch));
+          return;
+        }
+        updatePreferences(patch);
+      },
+    }, iconNode, h("span", {}, eachOption.label));
     buttons.push(button);
     group.append(button);
   }
 
   syncers.push((prefs) => {
+    const previousBtn = group.querySelector('[aria-pressed="true"]');
+    let pressedBtn = null;
     for (const [index, eachOption] of options.entries()) {
-      buttons[index].setAttribute("aria-pressed", String(prefs[prefKey] === eachOption.id));
+      const isPressed = prefs[prefKey] === eachOption.id;
+      buttons[index].setAttribute("aria-pressed", String(isPressed));
+      if (isPressed) {
+        pressedBtn = buttons[index];
+      }
+    }
+    if (pressedBtn) {
+      glideSelection(previousBtn, pressedBtn);
     }
   });
   return group;

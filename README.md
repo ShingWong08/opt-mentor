@@ -38,7 +38,7 @@ When running locally, you can also toggle between Local Python and Browser Pyodi
 - **Live memory preview**: Pause typing and inspect call frames, variables, heap objects with reference arrows, and `stdout` step by step. Scrub the timeline or click line numbers to set breakpoints.
 - **Interactive input & tests**: Handle `input()` prompts and run custom test cases alongside your script.
 - **Examples & Library**: Open built-in examples (basics, recursion, data structures, OOP, testing) or save, search, import, and export `.py` files.
-- **Editor & layout**: Multi-tab editing, autocomplete (`Ctrl+Space`; `Tab` inserts a suggestion, `Enter` always starts a new line), code formatting (`Ctrl+Shift+F`), find and replace, and a preview pane you can dock on any side (`Alt+Arrow`) on desktop, tablet, or phone.
+- **Editor & layout**: Multi-tab editing, autocomplete (`Ctrl+Space`; `Tab` inserts a suggestion, `Enter` always starts a new line), code formatting (`Ctrl+Shift+F`), undo and redo (`Ctrl+Z` / `Ctrl+Y`), VS Code-style multiple cursors (`Alt`+click adds or removes a caret; `Alt`+drag, `Shift+Alt`+drag or the middle button selects a column, stopping at each line's end; `Ctrl+Alt+Up` / `Down` adds a caret above or below; `Shift+Alt+I` puts one at the end of each selected line; typing, arrows, `Home` / `End`, copy and paste then work at every caret, and `Esc` goes back to one), find (`Ctrl+F`) and replace (`Ctrl+H`) with highlighted matches and multi-line search (`Shift+Enter` adds a line break), and a preview pane you can dock on any side (`Alt+Arrow`) on desktop, tablet, or phone.
 - **Themes & fonts**: Light/dark mode, 16 built-in themes, custom JSON themes, and custom fonts under **Customize** (`Ctrl+Shift+Alt+S`).
 
 ## Common Shortcuts

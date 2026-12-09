@@ -1,7 +1,7 @@
 // Interactive Python code editor with full syntax highlighting, line-number breakpoints,
 // step execution gutter markers, autocomplete, docstring inspect, find/replace, and mobile quick-keys.
 
-import { clear, h, icon, removeWithExit, toast } from "./dom.js";
+import { EASE_OUT, REDUCED_MOTION, h, icon, removeWithExit, toast } from "./dom.js";
 import { highlightPython, findMatchingBracket } from "./lexer.js";
 import { formatPythonCode } from "./formatter.js";
 import { getPreferences } from "./preferences.js";
@@ -14,6 +14,7 @@ const AUTO_PAIRS = {
   "'": "'",
 };
 const CLOSING_CHARS = new Set([")", "]", "}", '"', "'"]);
+const OPENING_BRACKETS = new Set(["(", "[", "{"]);
 const AUTO_CLOSE_NEXT_CHARS = new Set(["", " ", "\t", "\n", "\r", ")", "]", "}", ",", ":", ";"]);
 const QUOTE_CHARS = new Set(['"', "'"]);
 const STRING_PREFIX_RE = /^(?:f|r|b|u|fr|rf|br|rb)$/i;
@@ -28,6 +29,20 @@ const AFTER_DOT_RE = /\.\s*[A-Za-z0-9_]*$/;
 const CARET_MOVE_KEYS = new Set(["ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]);
 // Python indents with spaces and tabs only, so the indent guides measure just those.
 const LEADING_WHITESPACE_RE = /^[ \t]*/;
+// Most undo steps kept per document; each step holds the whole text, and a script is a few KB.
+const HISTORY_LIMIT = 500;
+// Typing or deleting with pauses shorter than this undoes as one step.
+const HISTORY_GROUP_MS = 1000;
+// Tabs and anything outside printable ASCII: where a line holds them, x positions are measured.
+const MEASURED_CHAR_RE = /[^\x20-\x7e]/;
+const ARROW_KEYS = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]);
+const MODIFIER_KEYS = new Set(["Shift", "Alt", "Control", "Meta", "AltGraph"]);
+// The find and replace boxes grow one row per line of a multi-line search, up to this many.
+const FIND_MAX_ROWS = 4;
+// A longer selection is not copied into the find box when it opens (Ctrl+A, then Ctrl+F).
+const FIND_SEED_MAX_LENGTH = 1000;
+// A new breakpoint dot grows out of the click; quick, so a row of clicks never waits on it.
+const BREAKPOINT_POP_MS = 180;
 const QUICK_KEYS = [
   { label: "Tab", title: "Indent", action: "tab", word: true },
   { label: "Out", title: "Outdent", action: "outdent", word: true },
@@ -72,7 +87,8 @@ const QUICK_KEYS = [
  *         - value: "", readOnly: false, label: "Python code", showMobileBar: true, showStatusBar: true
  * Returns:
  *     object: Editor controller { el, textarea, value, setStepLines, setErrorLine, setBreakpoints,
- *         getBreakpoints, jumpToLine, setTypography, formatCode, focus, destroy }.
+ *         getBreakpoints, jumpToLine, setTypography, formatCode, openFindBar("find" | "replace"),
+ *         focus, destroy }.
  */
 export function createPythonEditor({
   value = "",
@@ -106,25 +122,36 @@ export function createPythonEditor({
   });
   textarea.value = value;
 
-  const boxLayer = h("div", { class: "box-selection-layer", "aria-hidden": "true" });
-  const body = h("div", { class: "body" }, lineMarks, boxLayer, pre, textarea);
+  const boxLayer = h("div", { class: "cursor-layer", "aria-hidden": "true" });
+  const findLayer = h("div", { class: "find-layer", "aria-hidden": "true" });
+  const body = h("div", { class: "body" }, lineMarks, findLayer, boxLayer, pre, textarea);
   const editorBox = h("div", { class: "code-editor" }, gutter, body);
   if (readOnly) {
     editorBox.classList.add("readonly");
   }
 
-  const findBar = createFindBar(textarea, () => refreshAll());
+  const findBar = createFindBar(textarea, readOnly, refreshAll, revealOffset);
   const cursorText = h("span", {}, "Ln 1, Col 1");
   const matchBadge = h("span", { class: "bracket-badge", hidden: true });
   const initialTabSize = getPreferences().tabSize || 4;
   const spacesLabel = h("span", {}, `Spaces: ${initialTabSize}`);
+  let replaceButton = null;
+  if (!readOnly) {
+    replaceButton = h("button", {
+      type: "button",
+      class: "btn-link",
+      title: "Replace (Ctrl+H)",
+      onclick: () => toggleFindBar("replace"),
+    }, "Replace");
+  }
   const statusRight = h("div", { class: "editor-status-right" },
     h("button", {
       type: "button",
       class: "btn-link",
-      "aria-label": "Find and replace",
-      onclick: () => toggleFindBar(),
+      title: "Find (Ctrl+F)",
+      onclick: () => toggleFindBar("find"),
     }, "Find"),
+    replaceButton,
     spacesLabel);
   const statusBar = h("div", { class: "editor-status" },
     h("div", { class: "editor-status-left" }, cursorText, matchBadge),
@@ -134,7 +161,7 @@ export function createPythonEditor({
 
   let mobileBar = null;
   if (showMobileBar && !readOnly) {
-    mobileBar = createMobileKeybar(textarea);
+    mobileBar = createMobileKeybar(textarea, undo, redo);
     shell.append(mobileBar);
   }
   if (showStatusBar) {
@@ -156,12 +183,38 @@ export function createPythonEditor({
   let acWordStart = 0;
   let acRequestId = 0;
   let enterSuppressUntil = 0;
-  let boxSel = null;
-  let isBoxDragging = false;
-  let isApplyingBoxEdit = false;
-  let boxEditSuppressUntil = 0;
-  let boxExpectedValue = "";
+  // VS Code style carets: null while the textarea's own caret is the only one, else every
+  // caret as { anchor, head, goalCol }, the primary first. anchor and head are text offsets;
+  // goalCol is the visual column Up and Down aim for across shorter lines, null after other moves.
+  let cursors = null;
+  // The text the carets were placed in; a different text means someone else edited it.
+  let cursorsValue = "";
+  // The column selection being made (Alt+drag, Shift+Alt+click, Shift+Alt+arrows) as
+  // { fromLine, fromCol, toLine, toCol }. Its columns may lie past line ends, so dragging
+  // through short lines keeps the shape; the carets themselves never do.
+  let columnSelect = null;
+  let isColumnDragging = false;
+  // Where an Alt or middle-button press began, until it moves (a column drag) or ends (a click):
+  // its grid point for a drag, and the character boundary under it for a click.
+  let pressPoint = null;
+  let pressOffset = 0;
+  let isMiddlePress = false;
+  let isApplyingMultiEdit = false;
+  // The text and carets when an IME composition began over several carets, so the composed
+  // text, shown at the primary caret only while composing, can go to every caret at the end.
+  let compositionBase = null;
+  // The last copy from several carets, so pasting it back gives each caret its own piece.
+  let multiClipboard = null;
   const measureCanvas = document.createElement("canvas");
+  // The editor keeps its own undo history: box edits, Enter, formatting and line moves set the
+  // text directly, which the browser's own undo either skips or loses track of.
+  const undoStack = [];
+  const redoStack = [];
+  // The text and selection as they are now; it becomes an undo step when the next edit lands.
+  let currentState = captureState();
+  // "type" or "delete" while the next edit of that kind can still join the last undo step.
+  let lastEditKind = "";
+  let lastEditTime = 0;
 
   /**
    * Read the computed editor line-height in pixels.
@@ -195,6 +248,38 @@ export function createPythonEditor({
   }
 
   /**
+   * Distance from a line's start to one of its character boundaries, as the browser lays the
+   * text out. Columns times the character width is right for plain ASCII; Chinese and other
+   * wide characters (16px against 9.6px at 16px) and tabs after them are measured. Uses the
+   * font measureCharWidthPx last set.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - lineText (string): Text of one line.
+   *         - charIndex (number): Zero-based index inside lineText.
+   *         - charWidth (number): One character cell, from measureCharWidthPx.
+   *         - tabSize (number): Tab stop width in spaces.
+   * Returns:
+   *     number: Distance in CSS pixels.
+   */
+  function measureLineX(lineText, charIndex, charWidth, tabSize) {
+    const prefix = lineText.slice(0, charIndex);
+    if (!MEASURED_CHAR_RE.test(prefix)) {
+      return prefix.length * charWidth;
+    }
+    const context = measureCanvas.getContext("2d");
+    const tabWidth = tabSize * charWidth;
+    let x = 0;
+    for (const [index, eachSegment] of prefix.split("\t").entries()) {
+      if (index > 0) {
+        x = (Math.floor(x / tabWidth) + 1) * tabWidth;
+      }
+      x += context.measureText(eachSegment).width;
+    }
+    return x;
+  }
+
+  /**
    * Convert a character offset within a single line to its expanded visual column index.
    *
    * Parameters:
@@ -209,17 +294,15 @@ export function createPythonEditor({
     let col = 0;
     const limit = Math.min(charIndex, lineText.length);
     for (let index = 0; index < limit; index += 1) {
-      if (lineText[index] === "\t") {
-        col += tabSize - (col % tabSize);
-      } else {
-        col += 1;
-      }
+      col = getNextVisualCol(lineText.charCodeAt(index), col, tabSize);
     }
     return col;
   }
 
   /**
-   * Convert a visual column index on one line into the nearest character index in that line.
+   * Convert a visual column on one line into the character boundary nearest it, as VS Code
+   * does: inside a tab or wide character the closer side wins, a tie goes left, and past the
+   * end is the end.
    *
    * Parameters:
    *     Mandatory:
@@ -232,34 +315,231 @@ export function createPythonEditor({
   function visualColToCharIndex(lineText, targetCol, tabSize) {
     let col = 0;
     for (let index = 0; index < lineText.length; index += 1) {
-      if (col >= targetCol) {
+      const nextCol = getNextVisualCol(lineText.charCodeAt(index), col, tabSize);
+      if (nextCol >= targetCol) {
+        if (nextCol - targetCol < targetCol - col) {
+          return index + 1;
+        }
         return index;
       }
-      if (lineText[index] === "\t") {
-        col += tabSize - (col % tabSize);
-      } else {
-        col += 1;
-      }
+      col = nextCol;
     }
     return lineText.length;
   }
 
   /**
-   * Compute ordered 0-based rectangular selection bounds from the active box selection.
+   * The editor text with what offset and column maths needs, read once per operation.
+   *
+   * Returns:
+   *     object: { text, lines, lineStarts, tabSize }; lineStarts[n] is the offset where line n
+   *     begins.
+   */
+  function readLayout() {
+    const text = textarea.value;
+    const lineStarts = [0];
+    let newlineIndex = text.indexOf("\n");
+    while (newlineIndex !== -1) {
+      lineStarts.push(newlineIndex + 1);
+      newlineIndex = text.indexOf("\n", newlineIndex + 1);
+    }
+    return { text, lines: text.split("\n"), lineStarts, tabSize: getPreferences().tabSize || 4 };
+  }
+
+  /**
+   * Line holding a text offset.
    *
    * Parameters:
    *     Mandatory:
-   *         - selection (object): { anchorLine, anchorCol, focusLine, focusCol }.
+   *         - layout (object): From readLayout.
+   *         - offset (number): Character offset into the text.
    * Returns:
-   *     object: { startLine, endLine, startCol, endCol }.
+   *     number: Zero-based line index.
    */
-  function getBoxRect(selection) {
-    return {
-      startLine: Math.min(selection.anchorLine, selection.focusLine),
-      endLine: Math.max(selection.anchorLine, selection.focusLine),
-      startCol: Math.min(selection.anchorCol, selection.focusCol),
-      endCol: Math.max(selection.anchorCol, selection.focusCol),
-    };
+  function getLineOfOffset(layout, offset) {
+    let low = 0;
+    let high = layout.lineStarts.length - 1;
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2);
+      if (layout.lineStarts[middle] <= offset) {
+        low = middle;
+      } else {
+        high = middle - 1;
+      }
+    }
+    return low;
+  }
+
+  /**
+   * Line and visual column of a text offset.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - layout (object): From readLayout.
+   *         - offset (number): Character offset into the text.
+   * Returns:
+   *     object: { line, col }, both zero-based.
+   */
+  function offsetToPoint(layout, offset) {
+    const line = getLineOfOffset(layout, offset);
+    const col = charIndexToVisualCol(layout.lines[line], offset - layout.lineStarts[line], layout.tabSize);
+    return { line, col };
+  }
+
+  /**
+   * Text offset nearest a visual column on a line; a column past the line's end gives the end.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - layout (object): From readLayout.
+   *         - line (number): Zero-based line index.
+   *         - col (number): Zero-based visual column.
+   * Returns:
+   *     number: Character offset into the text.
+   */
+  function pointToOffset(layout, line, col) {
+    return layout.lineStarts[line] + visualColToCharIndex(layout.lines[line], col, layout.tabSize);
+  }
+
+  /**
+   * The textarea's own selection as a caret.
+   *
+   * Returns:
+   *     object: { anchor, head, goalCol }, head being the end the selection grows from.
+   */
+  function readNativeCursor() {
+    if (textarea.selectionDirection === "backward") {
+      return { anchor: textarea.selectionEnd, head: textarea.selectionStart, goalCol: null };
+    }
+    return { anchor: textarea.selectionStart, head: textarea.selectionEnd, goalCol: null };
+  }
+
+  /**
+   * Copy a caret list for the undo history, so later moves do not change the saved one.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - cursorList (Array<object> | null): Carets, or null for the textarea's own.
+   * Returns:
+   *     Array<object> | null: An independent copy.
+   */
+  function copyCursors(cursorList) {
+    if (!cursorList) {
+      return null;
+    }
+    const copied = [];
+    for (const eachCursor of cursorList) {
+      copied.push({ anchor: eachCursor.anchor, head: eachCursor.head, goalCol: eachCursor.goalCol });
+    }
+    return copied;
+  }
+
+  /**
+   * Whether two caret lists put the carets in the same places.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - first (Array<object> | null): A caret list.
+   *         - second (Array<object> | null): Another caret list.
+   * Returns:
+   *     boolean: true when both are null or hold equal carets in the same order.
+   */
+  function isSameCursorList(first, second) {
+    if (!first || !second) {
+      return first === second;
+    }
+    if (first.length !== second.length) {
+      return false;
+    }
+    for (const [index, eachCursor] of first.entries()) {
+      if (eachCursor.anchor !== second[index].anchor || eachCursor.head !== second[index].head) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Sort the carets, merge those that overlap, or touch where one has no selection, as VS Code
+   * does, and go back to the textarea's own caret when one is left. The primary stays first.
+   */
+  function normalizeCursors() {
+    const primary = cursors[0];
+    const sorted = sortCursors(cursors);
+    const merged = [];
+    let nextPrimary = primary;
+
+    for (const eachCursor of sorted) {
+      const previous = merged[merged.length - 1];
+      if (!previous || !shouldMergeCursors(previous, eachCursor)) {
+        merged.push(eachCursor);
+        continue;
+      }
+      const start = Math.min(getCursorStart(previous), getCursorStart(eachCursor));
+      const end = Math.max(getCursorEnd(previous), getCursorEnd(eachCursor));
+      // Two carets on the same spot keep their goal column; a merged selection starts afresh.
+      if (start !== getCursorStart(previous) || end !== getCursorEnd(previous)) {
+        previous.goalCol = null;
+      }
+      if (previous.head < previous.anchor) {
+        previous.anchor = end;
+        previous.head = start;
+      } else {
+        previous.anchor = start;
+        previous.head = end;
+      }
+      if (eachCursor === primary) {
+        nextPrimary = previous;
+      }
+    }
+
+    if (merged.length === 1) {
+      cursors = null;
+      setNativeSelection(merged[0]);
+      return;
+    }
+    cursors = [nextPrimary];
+    for (const eachCursor of merged) {
+      if (eachCursor !== nextPrimary) {
+        cursors.push(eachCursor);
+      }
+    }
+  }
+
+  /**
+   * Whether the next caret in text order runs into the previous one.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - previous (object): The earlier caret.
+   *         - next (object): The caret after it.
+   * Returns:
+   *     boolean: true when they should become one.
+   */
+  function shouldMergeCursors(previous, next) {
+    const isEitherEmpty = previous.anchor === previous.head || next.anchor === next.head;
+    if (isEitherEmpty) {
+      return getCursorStart(next) <= getCursorEnd(previous);
+    }
+    return getCursorStart(next) < getCursorEnd(previous);
+  }
+
+  /**
+   * Put the textarea's own selection on a caret, keeping its direction and the scroll position.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - cursor (object): { anchor, head }.
+   */
+  function setNativeSelection(cursor) {
+    const savedTop = textarea.scrollTop;
+    const savedLeft = textarea.scrollLeft;
+    if (cursor.head < cursor.anchor) {
+      textarea.setSelectionRange(cursor.head, cursor.anchor, "backward");
+    } else {
+      textarea.setSelectionRange(cursor.anchor, cursor.head, "forward");
+    }
+    textarea.scrollTop = savedTop;
+    textarea.scrollLeft = savedLeft;
   }
 
   /**
@@ -288,231 +568,1051 @@ export function createPythonEditor({
   }
 
   /**
-   * Convert a 0-based (lineIndex, visualCol) grid coordinate to a linear textarea character offset.
+   * Text offset of the character boundary nearest a pointer position, measured from the text
+   * as drawn, where a click puts the caret even after Chinese text.
    *
    * Parameters:
    *     Mandatory:
-   *         - text (string): Full editor text.
-   *         - lineIndex (number): Zero-based line index.
-   *         - visualCol (number): Zero-based visual column.
-   *         - tabSize (number): Tab stop width in spaces.
+   *         - clientX (number): Pointer clientX.
+   *         - clientY (number): Pointer clientY.
    * Returns:
-   *     number: Character offset into text.
+   *     number: Character offset into the text.
    */
-  function lineColToOffset(text, lineIndex, visualCol, tabSize) {
-    const lines = text.split("\n");
-    const boundedLine = Math.min(Math.max(0, lineIndex), lines.length - 1);
-    let offset = 0;
-    for (let index = 0; index < boundedLine; index += 1) {
-      offset += lines[index].length + 1;
+  function getOffsetAtClientPoint(clientX, clientY) {
+    const layout = readLayout();
+    const line = clientPointToGrid(clientX, clientY).line;
+    const lineText = layout.lines[line];
+    const padLeft = parseFloat(getComputedStyle(textarea).paddingLeft) || 0;
+    const x = clientX - textarea.getBoundingClientRect().left - padLeft + textarea.scrollLeft;
+    const charWidth = measureCharWidthPx();
+
+    // Boundaries only move right along a line: halve the range down to the pair around x.
+    let low = 0;
+    let high = lineText.length;
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2);
+      if (measureLineX(lineText, middle, charWidth, layout.tabSize) <= x) {
+        low = middle;
+      } else {
+        high = middle - 1;
+      }
     }
-    return offset + visualColToCharIndex(lines[boundedLine], visualCol, tabSize);
+    let index = low;
+    if (index < lineText.length) {
+      const leftX = measureLineX(lineText, index, charWidth, layout.tabSize);
+      const rightX = measureLineX(lineText, index + 1, charWidth, layout.tabSize);
+      if (rightX - x < x - leftX) {
+        index += 1;
+      }
+    }
+
+    return layout.lineStarts[line] + index;
   }
 
   /**
-   * Render visual selection rectangles, multi-line carets, and status readout for boxSel.
+   * Collapse the hidden native selection onto the primary caret's head. A selection made before
+   * (Ctrl+A) would otherwise stay live under the carets, and IME input, which starts at the
+   * native caret, would replace it. Also notes the text the carets belong to.
    */
-  function renderBoxSelection() {
-    clear(boxLayer);
-    if (!boxSel) {
-      editorBox.classList.remove("has-box-selection", "is-box-dragging");
+  function syncNativeCaret() {
+    const head = cursors[0].head;
+    setNativeSelection({ anchor: head, head });
+    cursorsValue = textarea.value;
+  }
+
+  /**
+   * Whether something other than the multi-caret code moved the caret or changed the text
+   * (find, formatting, a plain click), which leaves the carets pointing at the wrong places.
+   *
+   * Returns:
+   *     boolean: true when the carets should be dropped.
+   */
+  function areCursorsStale() {
+    if (!cursors || isApplyingMultiEdit || compositionBase) {
+      return false;
+    }
+    const head = cursors[0].head;
+    return textarea.value !== cursorsValue || textarea.selectionStart !== head || textarea.selectionEnd !== head;
+  }
+
+  /**
+   * Settle the carets after a change: merge them, point the textarea's own caret at the
+   * primary, redraw, and note them for undo. Cheaper than refreshAll: the code is unchanged.
+   */
+  function commitCursors() {
+    normalizeCursors();
+    if (cursors) {
+      syncNativeCaret();
+    }
+    renderCursors();
+    if (!cursors) {
+      showCaretStatus();
+    }
+    refreshGutterAndMarks(getCursorPosition().line);
+    rememberSelection();
+  }
+
+  /**
+   * Drop the extra carets without moving the textarea's own selection.
+   */
+  function clearCursors() {
+    cursors = null;
+    columnSelect = null;
+    renderCursors();
+  }
+
+  /**
+   * Keep only the primary caret, with its selection, as VS Code's Escape does.
+   */
+  function keepPrimaryCursor() {
+    const primary = cursors[0];
+    clearCursors();
+    setNativeSelection(primary);
+    showCaretStatus();
+    refreshGutterAndMarks(getCursorPosition().line);
+    rememberSelection();
+  }
+
+  /**
+   * Scroll just enough to show the text at offset, as a caret move does.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - offset (number): Character offset into the text.
+   */
+  function keepOffsetInView(offset) {
+    const layout = readLayout();
+    const line = getLineOfOffset(layout, offset);
+    const style = getComputedStyle(textarea);
+    const padTop = parseFloat(style.paddingTop) || 0;
+    const padLeft = parseFloat(style.paddingLeft) || 0;
+    const lineHeight = getLineHeightPx();
+    const charWidth = measureCharWidthPx();
+
+    const lineTop = line * lineHeight;
+    if (lineTop < textarea.scrollTop) {
+      textarea.scrollTop = lineTop;
+    } else if (lineTop + lineHeight + padTop * 2 > textarea.scrollTop + textarea.clientHeight) {
+      textarea.scrollTop = lineTop + lineHeight + padTop * 2 - textarea.clientHeight;
+    }
+    const caretLeft = measureLineX(layout.lines[line], offset - layout.lineStarts[line], charWidth, layout.tabSize);
+    if (caretLeft < textarea.scrollLeft) {
+      textarea.scrollLeft = caretLeft;
+    } else if (caretLeft + charWidth + padLeft * 2 > textarea.scrollLeft + textarea.clientWidth) {
+      textarea.scrollLeft = caretLeft + charWidth + padLeft * 2 - textarea.clientWidth;
+    }
+  }
+
+  /**
+   * Draw every caret and selection over the code, for the lines in view, and sum them up in
+   * the status bar. Without extra carets it only empties the layer.
+   */
+  function renderCursors() {
+    if (!cursors) {
+      boxLayer.replaceChildren();
+      editorBox.classList.remove("has-multi-cursor");
       return;
     }
+    editorBox.classList.add("has-multi-cursor");
 
-    editorBox.classList.add("has-box-selection");
-    editorBox.classList.toggle("is-box-dragging", isBoxDragging);
-
-    const rect = getBoxRect(boxSel);
-    const lineCount = textarea.value.split("\n").length;
-    const startLine = Math.min(Math.max(0, rect.startLine), lineCount - 1);
-    const endLine = Math.min(Math.max(0, rect.endLine), lineCount - 1);
+    const layout = readLayout();
     const style = getComputedStyle(textarea);
     const padLeft = parseFloat(style.paddingLeft) || 0;
     const padTop = parseFloat(style.paddingTop) || 0;
     const lineHeight = getLineHeightPx();
     const charWidth = measureCharWidthPx();
+    const firstVisibleLine = Math.floor((textarea.scrollTop - padTop) / lineHeight);
+    const lastVisibleLine = Math.ceil((textarea.scrollTop + textarea.clientHeight - padTop) / lineHeight);
     const frag = document.createDocumentFragment();
-    const selWidth = (rect.endCol - rect.startCol) * charWidth;
-    const caretLeft = padLeft + boxSel.focusCol * charWidth - textarea.scrollLeft;
+    let selectedCount = 0;
 
-    for (let lineIdx = startLine; lineIdx <= endLine; lineIdx += 1) {
-      const topPx = padTop + lineIdx * lineHeight - textarea.scrollTop;
-      if (rect.endCol > rect.startCol) {
-        const block = h("div", {
-          class: "box-sel-rect",
-          style: {
-            top: `${topPx}px`,
-            left: `${padLeft + rect.startCol * charWidth - textarea.scrollLeft}px`,
-            width: `${selWidth}px`,
-            height: `${lineHeight}px`,
-          },
-        });
-        frag.append(block);
-      }
-      const caretEl = h("div", {
-        class: "box-sel-caret",
+    // A block between two character boundaries of a line, at the x the text is drawn at, plus
+    // extraWidth (a line break's cell).
+    const placeBlock = (className, line, startIndex, endIndex, extraWidth) => {
+      const lineText = layout.lines[line];
+      const startX = measureLineX(lineText, startIndex, charWidth, layout.tabSize);
+      const endX = measureLineX(lineText, endIndex, charWidth, layout.tabSize) + extraWidth;
+      return h("div", {
+        class: className,
         style: {
-          top: `${topPx}px`,
-          left: `${caretLeft}px`,
+          top: `${padTop + line * lineHeight - textarea.scrollTop}px`,
+          left: `${padLeft + startX - textarea.scrollLeft}px`,
+          width: `${endX - startX}px`,
           height: `${lineHeight}px`,
         },
       });
-      frag.append(caretEl);
-    }
+    };
 
-    boxLayer.append(frag);
-    const selectedLineCount = endLine - startLine + 1;
-    if (rect.endCol > rect.startCol) {
-      cursorText.textContent = `Ln ${startLine + 1}–${endLine + 1}, Col ${rect.startCol + 1}–${rect.endCol + 1} (${selectedLineCount} lines)`;
-    } else {
-      cursorText.textContent = `Ln ${startLine + 1}–${endLine + 1}, Col ${boxSel.focusCol + 1} (${selectedLineCount} cursors)`;
+    for (const eachCursor of getDrawnCursors(layout)) {
+      const start = getCursorStart(eachCursor);
+      const end = getCursorEnd(eachCursor);
+      selectedCount += end - start;
+      if (end > start) {
+        const startLine = getLineOfOffset(layout, start);
+        const endLine = getLineOfOffset(layout, end);
+        const lastLine = Math.min(endLine, lastVisibleLine);
+        for (let line = Math.max(startLine, firstVisibleLine); line <= lastLine; line += 1) {
+          let startIndex = 0;
+          if (line === startLine) {
+            startIndex = start - layout.lineStarts[line];
+          }
+          // A selection running on past this line takes in its line break: one cell more.
+          let endIndex = layout.lines[line].length;
+          let breakWidth = charWidth;
+          if (line === endLine) {
+            endIndex = end - layout.lineStarts[line];
+            breakWidth = 0;
+          }
+          frag.append(placeBlock("multi-sel", line, startIndex, endIndex, breakWidth));
+        }
+      }
+      const headLine = getLineOfOffset(layout, eachCursor.head);
+      if (headLine >= firstVisibleLine && headLine <= lastVisibleLine) {
+        const headIndex = eachCursor.head - layout.lineStarts[headLine];
+        frag.append(placeBlock("multi-caret", headLine, headIndex, headIndex, 0));
+      }
     }
+    boxLayer.replaceChildren(frag);
+
+    // VS Code's status bar words for several carets.
+    if (selectedCount > 0) {
+      cursorText.textContent = `${cursors.length} selections (${selectedCount} characters selected)`;
+      return;
+    }
+    cursorText.textContent = `${cursors.length} selections`;
   }
 
   /**
-   * Dismiss rectangular selection, optionally moving the standard caret to its focus point.
+   * The carets where they stand in the text on screen. While an IME composes over several
+   * carets its text sits at the primary caret only, so the carets after it move along by its
+   * length until compositionend types it at every caret.
    *
    * Parameters:
-   *     Optional:
-   *         - restoreCaret (boolean): Whether to place the textarea caret at focusLine/focusCol.
-   *     Default:
-   *         - restoreCaret: false
+   *     Mandatory:
+   *         - layout (object): From readLayout, for the text on screen.
+   * Returns:
+   *     Array<object>: The carets to draw, the primary first.
    */
-  function clearBoxSelection(restoreCaret = false) {
-    if (!boxSel && !isBoxDragging) {
-      return;
+  function getDrawnCursors(layout) {
+    if (!compositionBase) {
+      return cursors;
     }
-    const prevSel = boxSel;
-    boxSel = null;
-    isBoxDragging = false;
-    editorBox.classList.remove("has-box-selection", "is-box-dragging");
-    clear(boxLayer);
-    if (restoreCaret && prevSel) {
-      const tabSize = getPreferences().tabSize || 4;
-      const targetOffset = lineColToOffset(textarea.value, prevSel.focusLine, prevSel.focusCol, tabSize);
-      textarea.setSelectionRange(targetOffset, targetOffset);
+    const growth = layout.text.length - compositionBase.value.length;
+    const composeAt = cursors[0].head;
+    const composedEnd = textarea.selectionEnd;
+    const drawn = [{ anchor: composedEnd, head: composedEnd, goalCol: null }];
+    for (const eachCursor of cursors.slice(1)) {
+      let shift = 0;
+      if (getCursorStart(eachCursor) >= composeAt) {
+        shift = growth;
+      }
+      drawn.push({ anchor: eachCursor.anchor + shift, head: eachCursor.head + shift, goalCol: null });
     }
+    return drawn;
+  }
+
+  /**
+   * Write the textarea caret's line and column in the status bar.
+   */
+  function showCaretStatus() {
     const pos = getCursorPosition();
     cursorText.textContent = `Ln ${pos.line}, Col ${pos.column + 1}`;
   }
 
   /**
-   * Extract the newline-joined text inside the active rectangular selection.
+   * The column selection a Shift+Alt gesture grows: from the primary caret's (or the textarea
+   * selection's) anchor to its head, as VS Code starts one. After Ctrl+A that is the top of
+   * the file.
    *
    * Returns:
-   *     string: Selected rectangular block across startLine..endLine.
+   *     object: { fromLine, fromCol, toLine, toCol } in visual columns.
    */
-  function getBoxSelectedText() {
-    if (!boxSel) {
-      return "";
+  function startColumnSelect() {
+    let cursor = readNativeCursor();
+    if (cursors) {
+      cursor = cursors[0];
     }
-    const rect = getBoxRect(boxSel);
-    const tabSize = getPreferences().tabSize || 4;
-    const lines = textarea.value.split("\n");
-    const out = [];
-    for (let lineIdx = rect.startLine; lineIdx <= rect.endLine && lineIdx < lines.length; lineIdx += 1) {
-      const lineText = lines[lineIdx];
-      const charStart = visualColToCharIndex(lineText, rect.startCol, tabSize);
-      const charEnd = visualColToCharIndex(lineText, rect.endCol, tabSize);
-      out.push(lineText.slice(charStart, charEnd));
-    }
-    return out.join("\n");
+    const layout = readLayout();
+    const from = offsetToPoint(layout, cursor.anchor);
+    const to = offsetToPoint(layout, cursor.head);
+    return { fromLine: from.line, fromCol: from.col, toLine: to.line, toCol: to.col };
   }
 
   /**
-   * Apply a per-line edit across the rectangular selection while keeping scroll position stable.
+   * Turn the column selection's corners into one caret per line, as VS Code's column select
+   * does: each line's span stops at that line's text, so nothing is padded with spaces. When
+   * the span has width, a line that ends before its left edge gets no caret; if that leaves
+   * none, every line gets a caret at its end. The first line's caret is the primary.
+   */
+  function applyColumnSelect() {
+    const layout = readLayout();
+    const { fromLine, fromCol, toLine, toCol } = columnSelect;
+    const leftCol = Math.min(fromCol, toCol);
+    let lineStep = 1;
+    if (toLine < fromLine) {
+      lineStep = -1;
+    }
+    const lineCount = Math.abs(toLine - fromLine) + 1;
+    const nextCursors = [];
+    const lineEnds = [];
+
+    for (let step = 0; step < lineCount; step += 1) {
+      const line = fromLine + step * lineStep;
+      const lineText = layout.lines[line];
+      lineEnds.push(layout.lineStarts[line] + lineText.length);
+      const lineWidth = charIndexToVisualCol(lineText, lineText.length, layout.tabSize);
+      if (fromCol !== toCol && lineWidth < leftCol) {
+        continue;
+      }
+      nextCursors.push({
+        anchor: pointToOffset(layout, line, fromCol),
+        head: pointToOffset(layout, line, toCol),
+        goalCol: null,
+      });
+    }
+    if (nextCursors.length === 0) {
+      for (const eachEnd of lineEnds) {
+        nextCursors.push({ anchor: eachEnd, head: eachEnd, goalCol: null });
+      }
+    }
+
+    cursors = nextCursors;
+    commitCursors();
+  }
+
+  /**
+   * Move the column selection's moving corner one line or column, as Shift+Alt+arrows do.
+   * Right stops at the end of the longest line in the selection, as in VS Code.
    *
    * Parameters:
    *     Mandatory:
-   *         - transformLine (Function): Receives (lineText, charStart, charEnd, startCol, endCol, relIdx)
-   *           and returns the updated line string.
-   *         - nextFocusCol (number): Resulting visual column for all carets after the edit.
+   *         - key (string): ArrowUp, ArrowDown, ArrowLeft or ArrowRight.
    */
-  function applyBoxEdit(transformLine, nextFocusCol) {
-    if (!boxSel || readOnly) {
+  function stepColumnSelect(key) {
+    if (!columnSelect) {
+      columnSelect = startColumnSelect();
+    }
+    const layout = readLayout();
+
+    if (key === "ArrowUp") {
+      columnSelect.toLine = Math.max(0, columnSelect.toLine - 1);
+    } else if (key === "ArrowDown") {
+      columnSelect.toLine = Math.min(layout.lines.length - 1, columnSelect.toLine + 1);
+    } else if (key === "ArrowLeft") {
+      columnSelect.toCol = Math.max(0, columnSelect.toCol - 1);
+    } else {
+      const topLine = Math.min(columnSelect.fromLine, columnSelect.toLine);
+      const bottomLine = Math.max(columnSelect.fromLine, columnSelect.toLine);
+      let widestCol = 0;
+      for (let line = topLine; line <= bottomLine; line += 1) {
+        const lineText = layout.lines[line];
+        widestCol = Math.max(widestCol, charIndexToVisualCol(lineText, lineText.length, layout.tabSize));
+      }
+      if (columnSelect.toCol < widestCol) {
+        columnSelect.toCol += 1;
+      }
+    }
+
+    applyColumnSelect();
+    keepOffsetInView(pointToOffset(layout, columnSelect.toLine, columnSelect.toCol));
+  }
+
+  /**
+   * Scroll the primary caret, or the textarea's own, into view after a move.
+   */
+  function revealPrimary() {
+    if (cursors) {
+      keepOffsetInView(cursors[0].head);
       return;
     }
-    const rect = getBoxRect(boxSel);
-    const tabSize = getPreferences().tabSize || 4;
-    const lines = textarea.value.split("\n");
-    const endLine = Math.min(rect.endLine, lines.length - 1);
+    keepOffsetInView(readNativeCursor().head);
+  }
 
-    let rangeStart = 0;
-    for (let index = 0; index < rect.startLine; index += 1) {
-      rangeStart += lines[index].length + 1;
-    }
-    let rangeEnd = rangeStart;
-    const replacedLines = [];
+  /**
+   * Move every caret with an arrow, Home or End key, as VS Code moves multiple cursors. Left
+   * and Right first collapse a selection to that edge; Up and Down keep aiming at the column
+   * they started from across shorter lines; Home goes to the first non-blank character, then
+   * to the line start.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - key (string): An arrow key, Home or End.
+   *         - isExtending (boolean): Shift is held, so the selections grow instead.
+   *         - isByWord (boolean): Ctrl is held, so Left and Right move a word.
+   */
+  function moveCursors(key, isExtending, isByWord) {
+    const layout = readLayout();
 
-    for (let lineIdx = rect.startLine; lineIdx <= endLine; lineIdx += 1) {
-      const lineText = lines[lineIdx];
-      rangeEnd += lineText.length;
-      if (lineIdx < endLine) {
-        rangeEnd += 1;
+    for (const eachCursor of cursors) {
+      const start = getCursorStart(eachCursor);
+      const end = getCursorEnd(eachCursor);
+      const isCollapsing = start !== end && !isExtending;
+      let head = eachCursor.head;
+      let goalCol = null;
+
+      if (key === "ArrowLeft") {
+        if (isByWord) {
+          head = findWordStartLeft(layout.text, head);
+        } else if (isCollapsing) {
+          head = start;
+        } else {
+          head = Math.max(0, head - 1);
+        }
+      } else if (key === "ArrowRight") {
+        if (isByWord) {
+          head = findWordEndRight(layout.text, head);
+        } else if (isCollapsing) {
+          head = end;
+        } else {
+          head = Math.min(layout.text.length, head + 1);
+        }
+      } else if (key === "ArrowUp" || key === "ArrowDown") {
+        let lineDelta = -1;
+        let from = start;
+        if (key === "ArrowDown") {
+          lineDelta = 1;
+          from = end;
+        }
+        if (!isCollapsing) {
+          from = head;
+        }
+        const point = offsetToPoint(layout, from);
+        goalCol = point.col;
+        if (eachCursor.goalCol !== null && !isCollapsing) {
+          goalCol = eachCursor.goalCol;
+        }
+        const targetLine = point.line + lineDelta;
+        if (targetLine < 0) {
+          head = 0;
+          goalCol = null;
+        } else if (targetLine >= layout.lines.length) {
+          head = layout.text.length;
+          goalCol = null;
+        } else {
+          head = pointToOffset(layout, targetLine, goalCol);
+        }
+      } else {
+        const line = getLineOfOffset(layout, head);
+        const lineStart = layout.lineStarts[line];
+        const lineText = layout.lines[line];
+        if (key === "End") {
+          head = lineStart + lineText.length;
+        } else {
+          const indentLength = LEADING_WHITESPACE_RE.exec(lineText)[0].length;
+          let firstNonBlank = lineStart + indentLength;
+          if (indentLength === lineText.length) {
+            firstNonBlank = lineStart;
+          }
+          head = firstNonBlank;
+          if (eachCursor.head === firstNonBlank) {
+            head = lineStart;
+          }
+        }
       }
-      const charStart = visualColToCharIndex(lineText, rect.startCol, tabSize);
-      const charEnd = visualColToCharIndex(lineText, rect.endCol, tabSize);
-      replacedLines.push(transformLine(lineText, charStart, charEnd, rect.startCol, rect.endCol, lineIdx - rect.startLine));
+
+      eachCursor.head = head;
+      if (!isExtending) {
+        eachCursor.anchor = head;
+      }
+      eachCursor.goalCol = goalCol;
+    }
+
+    columnSelect = null;
+    commitCursors();
+    revealPrimary();
+  }
+
+  /**
+   * Add a caret where Alt was clicked, or, when there are several, remove the one whose
+   * selection holds that spot, as VS Code's Alt+click does.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - offset (number): Text offset of the click.
+   */
+  function toggleCursorAt(offset) {
+    if (!cursors) {
+      cursors = [readNativeCursor()];
+    }
+    columnSelect = null;
+    if (cursors.length > 1) {
+      for (const [index, eachCursor] of cursors.entries()) {
+        if (getCursorStart(eachCursor) <= offset && offset <= getCursorEnd(eachCursor)) {
+          cursors.splice(index, 1);
+          commitCursors();
+          return;
+        }
+      }
+    }
+    cursors.push({ anchor: offset, head: offset, goalCol: null });
+    commitCursors();
+  }
+
+  /**
+   * Add a caret on the line above or below every caret, at the same column where the line
+   * is long enough, as VS Code's Ctrl+Alt+Up / Down does.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - lineDelta (number): -1 for the line above, 1 for the line below.
+   */
+  function addCursorsVertically(lineDelta) {
+    if (!cursors) {
+      cursors = [readNativeCursor()];
+    }
+    const layout = readLayout();
+    const added = [];
+    for (const eachCursor of cursors) {
+      const anchorPoint = offsetToPoint(layout, eachCursor.anchor);
+      const headPoint = offsetToPoint(layout, eachCursor.head);
+      const anchorLine = anchorPoint.line + lineDelta;
+      const headLine = headPoint.line + lineDelta;
+      if (Math.min(anchorLine, headLine) < 0 || Math.max(anchorLine, headLine) >= layout.lines.length) {
+        continue;
+      }
+      let goalCol = headPoint.col;
+      if (eachCursor.goalCol !== null) {
+        goalCol = eachCursor.goalCol;
+      }
+      const head = pointToOffset(layout, headLine, goalCol);
+      // A caret without a selection stays one: its anchor goes where its head goes.
+      let anchor = head;
+      if (eachCursor.anchor !== eachCursor.head) {
+        anchor = pointToOffset(layout, anchorLine, anchorPoint.col);
+      }
+      added.push({ anchor, head, goalCol });
+    }
+    for (const eachCursor of added) {
+      cursors.push(eachCursor);
+    }
+
+    columnSelect = null;
+    commitCursors();
+    if (added.length > 0) {
+      keepOffsetInView(added[added.length - 1].head);
+    }
+  }
+
+  /**
+   * Put a caret at the end of every line each selection covers, as VS Code's Shift+Alt+I
+   * does; on a selection's last line the caret goes where the selection ends. Carets without
+   * a selection add nothing.
+   */
+  function addCursorsToLineEnds() {
+    let selections = [readNativeCursor()];
+    if (cursors) {
+      selections = cursors;
+    }
+    const layout = readLayout();
+    const added = [];
+    for (const eachCursor of selections) {
+      const start = getCursorStart(eachCursor);
+      const end = getCursorEnd(eachCursor);
+      if (start === end) {
+        continue;
+      }
+      const lastLine = getLineOfOffset(layout, end);
+      for (let line = getLineOfOffset(layout, start); line < lastLine; line += 1) {
+        const lineEnd = layout.lineStarts[line] + layout.lines[line].length;
+        added.push({ anchor: lineEnd, head: lineEnd, goalCol: null });
+      }
+      if (end > layout.lineStarts[lastLine]) {
+        added.push({ anchor: end, head: end, goalCol: null });
+      }
+    }
+    if (added.length === 0) {
+      return;
+    }
+
+    cursors = added;
+    columnSelect = null;
+    commitCursors();
+    revealPrimary();
+  }
+
+  /**
+   * Put new text in the editor after a multi-caret edit, replacing only the part that
+   * changed. The carets must already hold their places in the new text. The input event it
+   * sends records the undo step (typing in one run stays one step) and tells the studio.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - nextText (string): The whole text after the edit.
+   *         - inputType (string): The edit's kind, as an InputEvent names it; "" for none.
+   *         - data (string | null): Typed text, for insertText.
+   */
+  function applyMultiEdit(nextText, inputType, data) {
+    const text = textarea.value;
+    columnSelect = null;
+    if (nextText === text) {
+      commitCursors();
+      return;
+    }
+
+    let prefix = 0;
+    const shorterLength = Math.min(text.length, nextText.length);
+    while (prefix < shorterLength && text[prefix] === nextText[prefix]) {
+      prefix += 1;
+    }
+    let suffix = 0;
+    while (suffix < shorterLength - prefix && text[text.length - 1 - suffix] === nextText[nextText.length - 1 - suffix]) {
+      suffix += 1;
     }
 
     const savedTop = textarea.scrollTop;
     const savedLeft = textarea.scrollLeft;
-    const replacementBlock = replacedLines.join("\n");
-    isApplyingBoxEdit = true;
-    boxEditSuppressUntil = performance.now() + 80;
+    isApplyingMultiEdit = true;
     try {
-      textarea.setRangeText(replacementBlock, rangeStart, rangeEnd, "end");
-      boxExpectedValue = textarea.value;
-      const boundedCol = Math.max(0, nextFocusCol);
-      boxSel = {
-        anchorLine: rect.startLine,
-        anchorCol: boundedCol,
-        focusLine: endLine,
-        focusCol: boundedCol,
-      };
-      const caretOffset = lineColToOffset(textarea.value, endLine, boundedCol, tabSize);
-      textarea.setSelectionRange(caretOffset, caretOffset);
+      textarea.setRangeText(nextText.slice(prefix, nextText.length - suffix), prefix, text.length - suffix);
+      normalizeCursors();
+      if (cursors) {
+        syncNativeCaret();
+      }
       textarea.scrollTop = savedTop;
       textarea.scrollLeft = savedLeft;
-      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      textarea.dispatchEvent(new InputEvent("input", { bubbles: true, inputType, data }));
     } finally {
-      isApplyingBoxEdit = false;
+      isApplyingMultiEdit = false;
     }
-    refreshAll();
+    revealPrimary();
   }
 
   /**
-   * Extend or initialize a rectangular selection via Alt+Shift+Arrow keys.
+   * Apply one edit per caret, in text order. Each edit names the old span it replaces and the
+   * text that goes there; the caret then selects selectFrom..selectTo of that text (default:
+   * just after it). An edit reaching back into the previous caret's starts after it instead.
    *
    * Parameters:
    *     Mandatory:
-   *         - key (string): ArrowUp, ArrowDown, ArrowLeft, or ArrowRight.
+   *         - makeEdit (Function): (cursor, text, index) => { start, end, text, selectFrom?,
+   *           selectTo? }, index counting carets in text order.
+   *     Optional:
+   *         - inputType (string): The edit's kind for the undo history.
+   *         - data (string | null): Typed text, for insertText.
+   *     Default:
+   *         - inputType: "", data: null
    */
-  function stepBoxSelectionWithKey(key) {
-    const lines = textarea.value.split("\n");
+  function editCursors(
+    makeEdit,
+
+    inputType = "",
+    data = null,
+  ) {
+    if (readOnly) {
+      return;
+    }
+    const text = textarea.value;
+    const sorted = sortCursors(cursors);
+    let nextText = "";
+    let copiedUpTo = 0;
+    let shift = 0;
+
+    for (const [index, eachCursor] of sorted.entries()) {
+      const edit = makeEdit(eachCursor, text, index);
+      const start = Math.max(edit.start, copiedUpTo);
+      const end = Math.max(edit.end, start);
+      let selectFrom = edit.text.length;
+      let selectTo = edit.text.length;
+      if (edit.selectFrom !== undefined) {
+        selectFrom = edit.selectFrom;
+        selectTo = edit.selectTo;
+      }
+      nextText += text.slice(copiedUpTo, start) + edit.text;
+      eachCursor.anchor = start + shift + selectFrom;
+      eachCursor.head = start + shift + selectTo;
+      eachCursor.goalCol = null;
+      shift += edit.text.length - (end - start);
+      copiedUpTo = end;
+    }
+    nextText += text.slice(copiedUpTo);
+    applyMultiEdit(nextText, inputType, data);
+  }
+
+  /**
+   * Type text at every caret, replacing selections. A bracket or quote wraps a selection,
+   * closes itself where the single caret would, and a typed closer steps over the same
+   * closer instead of adding another.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - typed (string): The typed text.
+   *     Optional:
+   *         - canPair (boolean): Apply the bracket and quote rules; off for IME text.
+   *     Default:
+   *         - canPair: true
+   */
+  function typeIntoCursors(
+    typed,
+
+    canPair = true,
+  ) {
+    let closer;
+    if (canPair) {
+      closer = AUTO_PAIRS[typed];
+    }
+    editCursors((cursor, text) => {
+      const start = getCursorStart(cursor);
+      const end = getCursorEnd(cursor);
+      if (closer !== undefined && start !== end) {
+        return { start, end, text: typed + text.slice(start, end) + closer, selectFrom: 1, selectTo: 1 + end - start };
+      }
+      if (canPair && start === end && CLOSING_CHARS.has(typed) && text[start] === typed) {
+        return { start, end, text: "", selectFrom: 1, selectTo: 1 };
+      }
+      if (closer !== undefined && shouldAutoClosePair(typed, text, start)) {
+        return { start, end, text: typed + closer, selectFrom: 1, selectTo: 1 };
+      }
+      return { start, end, text: typed };
+    }, "insertText", typed);
+  }
+
+  /**
+   * Start a new line at every caret, keeping its indent, one level deeper after a ":", and
+   * opening an indented line between a bracket pair, as Enter does for one caret.
+   */
+  function newlineIntoCursors() {
+    const indentUnit = " ".repeat(getPreferences().tabSize || 4);
+    editCursors((cursor, text) => {
+      const start = getCursorStart(cursor);
+      const end = getCursorEnd(cursor);
+      const lineStart = text.lastIndexOf("\n", start - 1) + 1;
+      const beforeCursor = text.slice(lineStart, start);
+      let indent = LEADING_WHITESPACE_RE.exec(beforeCursor)[0];
+      const prevChar = text[start - 1];
+      if (OPENING_BRACKETS.has(prevChar) && AUTO_PAIRS[prevChar] === text[end]) {
+        const opened = "\n" + indent + indentUnit;
+        return { start, end, text: opened + "\n" + indent, selectFrom: opened.length, selectTo: opened.length };
+      }
+      if (/:\s*(#.*)?$/.test(beforeCursor)) {
+        indent += indentUnit;
+      }
+      return { start, end, text: "\n" + indent };
+    }, "insertLineBreak");
+  }
+
+  /**
+   * Backspace at every caret: delete the selection, or the character before, both halves of
+   * an empty bracket pair, back to the previous indent level in leading spaces, or with Ctrl
+   * the word before.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - isByWord (boolean): Ctrl is held.
+   */
+  function backspaceCursors(isByWord) {
     const tabSize = getPreferences().tabSize || 4;
-    if (!boxSel) {
-      const pos = getCursorPosition();
-      const lineIdx = pos.line - 1;
-      const curCol = charIndexToVisualCol(lines[lineIdx] || "", pos.column, tabSize);
-      boxSel = {
-        anchorLine: lineIdx,
-        anchorCol: curCol,
-        focusLine: lineIdx,
-        focusCol: curCol,
-      };
+    editCursors((cursor, text) => {
+      const start = getCursorStart(cursor);
+      const end = getCursorEnd(cursor);
+      if (start !== end || start === 0) {
+        return { start, end, text: "" };
+      }
+      if (isByWord) {
+        return { start: findWordStartLeft(text, start), end, text: "" };
+      }
+      const prevChar = text[start - 1];
+      if (AUTO_PAIRS[prevChar] !== undefined && AUTO_PAIRS[prevChar] === text[start]) {
+        return { start: start - 1, end: start + 1, text: "" };
+      }
+      const beforeCursor = text.slice(text.lastIndexOf("\n", start - 1) + 1, start);
+      if (/^ +$/.test(beforeCursor)) {
+        let dropCount = beforeCursor.length % tabSize;
+        if (dropCount === 0) {
+          dropCount = tabSize;
+        }
+        return { start: start - dropCount, end, text: "" };
+      }
+      return { start: start - 1, end, text: "" };
+    }, "deleteContentBackward");
+  }
+
+  /**
+   * Delete at every caret: the selection, or the character after, or with Ctrl the word after.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - isByWord (boolean): Ctrl is held.
+   */
+  function deleteCursors(isByWord) {
+    editCursors((cursor, text) => {
+      const start = getCursorStart(cursor);
+      const end = getCursorEnd(cursor);
+      if (start !== end) {
+        return { start, end, text: "" };
+      }
+      if (isByWord) {
+        return { start, end: findWordEndRight(text, start), text: "" };
+      }
+      return { start, end: Math.min(text.length, start + 1), text: "" };
+    }, "deleteContentForward");
+  }
+
+  /**
+   * Tab with several carets, as in VS Code: a caret, or a selection inside one line, becomes
+   * spaces up to the next tab stop; when some caret holds whole lines, every caret's lines are
+   * indented instead. Shift+Tab outdents every caret's lines.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - isOutdent (boolean): Shift is held.
+   */
+  function indentCursors(isOutdent) {
+    const layout = readLayout();
+    let hasWholeLines = false;
+    for (const eachCursor of cursors) {
+      const start = getCursorStart(eachCursor);
+      const end = getCursorEnd(eachCursor);
+      const line = getLineOfOffset(layout, start);
+      const lineEnd = layout.lineStarts[line] + layout.lines[line].length;
+      if (start !== end && (end > lineEnd || (start === layout.lineStarts[line] && end === lineEnd))) {
+        hasWholeLines = true;
+      }
+    }
+    if (isOutdent || hasWholeLines) {
+      shiftCursorLines(layout, isOutdent);
+      return;
     }
 
-    if (key === "ArrowUp") {
-      boxSel.focusLine = Math.max(0, boxSel.focusLine - 1);
-    } else if (key === "ArrowDown") {
-      boxSel.focusLine = Math.min(lines.length - 1, boxSel.focusLine + 1);
-    } else if (key === "ArrowLeft") {
-      boxSel.focusCol = Math.max(0, boxSel.focusCol - 1);
-    } else if (key === "ArrowRight") {
-      boxSel.focusCol += 1;
+    editCursors((cursor) => {
+      const start = getCursorStart(cursor);
+      const col = offsetToPoint(layout, start).col;
+      return { start, end: getCursorEnd(cursor), text: " ".repeat(layout.tabSize - (col % layout.tabSize)) };
+    });
+  }
+
+  /**
+   * Indent or outdent, by one level, every line a caret touches, each line once however many
+   * carets it holds, and keep the carets on the same text.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - layout (object): From readLayout, for the text before the change.
+   *         - isOutdent (boolean): Remove up to one level of leading spaces instead.
+   */
+  function shiftCursorLines(layout, isOutdent) {
+    const indentUnit = " ".repeat(layout.tabSize);
+    const outdentRe = new RegExp(`^ {1,${layout.tabSize}}`);
+    const touchedLines = new Set();
+    for (const eachCursor of cursors) {
+      const lastLine = getLineOfOffset(layout, getCursorEnd(eachCursor));
+      for (let line = getLineOfOffset(layout, getCursorStart(eachCursor)); line <= lastLine; line += 1) {
+        touchedLines.add(line);
+      }
     }
-    renderBoxSelection();
+
+    const nextLines = [];
+    // Characters each line gained at its start (negative when outdented), and where it now begins.
+    const shifts = [];
+    const nextLineStarts = [];
+    let nextOffset = 0;
+    for (const [index, eachLine] of layout.lines.entries()) {
+      let nextLine = eachLine;
+      if (touchedLines.has(index) && isOutdent) {
+        nextLine = eachLine.replace(outdentRe, "");
+      } else if (touchedLines.has(index) && eachLine.length > 0) {
+        nextLine = indentUnit + eachLine;
+      }
+      nextLines.push(nextLine);
+      shifts.push(nextLine.length - eachLine.length);
+      nextLineStarts.push(nextOffset);
+      nextOffset += nextLine.length + 1;
+    }
+
+    const mapOffset = (offset) => {
+      const line = getLineOfOffset(layout, offset);
+      return nextLineStarts[line] + Math.max(0, offset - layout.lineStarts[line] + shifts[line]);
+    };
+    for (const eachCursor of cursors) {
+      eachCursor.anchor = mapOffset(eachCursor.anchor);
+      eachCursor.head = mapOffset(eachCursor.head);
+      eachCursor.goalCol = null;
+    }
+    applyMultiEdit(nextLines.join("\n"), "", null);
+  }
+
+  /**
+   * The text Ctrl+C takes from several carets, as VS Code copies it: each caret's selection,
+   * or its whole line when it selects nothing, a line each. Keeps the pieces, so pasting the
+   * same text onto as many carets gives each caret its own piece back.
+   *
+   * Returns:
+   *     string: Text for the clipboard; whole lines alone each end with a line break.
+   */
+  function copyFromCursors() {
+    const layout = readLayout();
+    const pieces = [];
+    let hasSelection = false;
+    let previousLine = -1;
+    for (const eachCursor of sortCursors(cursors)) {
+      const line = getLineOfOffset(layout, getCursorStart(eachCursor));
+      if (eachCursor.anchor !== eachCursor.head) {
+        pieces.push(layout.text.slice(getCursorStart(eachCursor), getCursorEnd(eachCursor)));
+        hasSelection = true;
+      } else if (line !== previousLine) {
+        pieces.push(layout.lines[line]);
+      }
+      previousLine = line;
+    }
+
+    let copied = pieces.join("\n");
+    if (!hasSelection) {
+      copied += "\n";
+    }
+    multiClipboard = { text: copied, pieces };
+    return copied;
+  }
+
+  /**
+   * Ctrl+X with several carets: copy as copyFromCursors does, then delete each caret's
+   * selection, or its whole line when it selects nothing.
+   *
+   * Returns:
+   *     string: Text for the clipboard.
+   */
+  function cutFromCursors() {
+    const copied = copyFromCursors();
+    const layout = readLayout();
+
+    editCursors((cursor) => {
+      if (cursor.anchor !== cursor.head) {
+        return { start: getCursorStart(cursor), end: getCursorEnd(cursor), text: "" };
+      }
+      // The line goes with one of its line breaks: the one after it, or before the last line.
+      const line = getLineOfOffset(layout, cursor.head);
+      let start = layout.lineStarts[line];
+      let end = start + layout.lines[line].length;
+      if (line < layout.lines.length - 1) {
+        end += 1;
+      } else if (line > 0) {
+        start -= 1;
+      }
+      return { start, end, text: "" };
+    }, "deleteByCut");
+    return copied;
+  }
+
+  /**
+   * Paste at every caret. Text copied from as many carets, or with one line per caret, is
+   * shared out a line each, as VS Code does; anything else goes whole to every caret.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - pasted (string): Clipboard text with "\n" line breaks.
+   */
+  function pasteIntoCursors(pasted) {
+    let pieces = null;
+    if (multiClipboard && multiClipboard.text === pasted && multiClipboard.pieces.length === cursors.length) {
+      pieces = multiClipboard.pieces;
+    } else {
+      const pastedLines = pasted.split("\n");
+      if (pasted.endsWith("\n")) {
+        pastedLines.pop();
+      }
+      if (pastedLines.length === cursors.length) {
+        pieces = pastedLines;
+      }
+    }
+
+    editCursors((cursor, text, index) => {
+      let piece = pasted;
+      if (pieces) {
+        piece = pieces[index];
+      }
+      return { start: getCursorStart(cursor), end: getCursorEnd(cursor), text: piece };
+    }, "insertFromPaste");
+  }
+
+  /**
+   * Run a key on every caret. Keys it leaves alone go on to the editor's normal handling.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - event (KeyboardEvent): The keydown.
+   * Returns:
+   *     boolean: true when the key was used.
+   */
+  function handleMultiCursorKey(event) {
+    // Alt+arrows belong to the studio; a key inside an IME composition belongs to the IME.
+    if (event.altKey || event.isComposing || event.keyCode === 229) {
+      return false;
+    }
+    const key = event.key;
+    const isCtrl = event.ctrlKey || event.metaKey;
+
+    if (key === "ArrowLeft" || key === "ArrowRight") {
+      moveCursors(key, event.shiftKey, isCtrl);
+      return true;
+    }
+    if (isCtrl) {
+      if (readOnly) {
+        return false;
+      }
+      if (key === "Backspace") {
+        backspaceCursors(true);
+        return true;
+      }
+      if (key === "Delete") {
+        deleteCursors(true);
+        return true;
+      }
+      return false;
+    }
+    if (ARROW_KEYS.has(key) || key === "Home" || key === "End") {
+      moveCursors(key, event.shiftKey, false);
+      return true;
+    }
+    if (readOnly) {
+      return false;
+    }
+
+    if (key === "Backspace") {
+      backspaceCursors(false);
+    } else if (key === "Delete") {
+      deleteCursors(false);
+    } else if (key === "Enter") {
+      newlineIntoCursors();
+    } else if (key === "Tab") {
+      indentCursors(event.shiftKey);
+    } else if ([...key].length === 1) {
+      typeIntoCursors(key);
+    } else {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Run a beforeinput edit on every caret, for keyboards whose keydown says nothing usable
+   * (phone keyboards send "Unidentified").
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - event (InputEvent): The beforeinput.
+   * Returns:
+   *     boolean: true when the edit was made.
+   */
+  function handleMultiCursorInput(event) {
+    if (readOnly) {
+      return false;
+    }
+    const inputType = event.inputType;
+    if (inputType === "insertText" && event.data) {
+      typeIntoCursors(event.data);
+      return true;
+    }
+    if (inputType === "insertLineBreak" || inputType === "insertParagraph") {
+      newlineIntoCursors();
+      return true;
+    }
+    if (inputType === "deleteContentBackward" || inputType === "deleteWordBackward") {
+      backspaceCursors(inputType === "deleteWordBackward");
+      return true;
+    }
+    if (inputType === "deleteContentForward" || inputType === "deleteWordForward") {
+      deleteCursors(inputType === "deleteWordForward");
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -525,8 +1625,105 @@ export function createPythonEditor({
     // The rows span the whole width, so only their indent guides follow horizontal scrolling.
     lineMarks.style.setProperty("--scroll-x", `${textarea.scrollLeft}px`);
     gutter.scrollTop = textarea.scrollTop;
-    if (boxSel) {
-      renderBoxSelection();
+    if (cursors) {
+      renderCursors();
+    }
+    renderFindMatches();
+  }
+
+  /**
+   * Draw the find matches in view behind the code, the selected one stronger. A match across
+   * lines gets one block per line, plus one cell for each line break it takes in.
+   */
+  function renderFindMatches() {
+    if (findBar.mode === "") {
+      findLayer.replaceChildren();
+      return;
+    }
+    const found = findBar.refresh();
+    if (found.starts.length === 0) {
+      findLayer.replaceChildren();
+      return;
+    }
+
+    const lines = textarea.value.split("\n");
+    const style = getComputedStyle(textarea);
+    const padLeft = parseFloat(style.paddingLeft) || 0;
+    const padTop = parseFloat(style.paddingTop) || 0;
+    const lineHeight = getLineHeightPx();
+    const charWidth = measureCharWidthPx();
+    const tabSize = getPreferences().tabSize || 4;
+    const firstVisibleLine = Math.floor((textarea.scrollTop - padTop) / lineHeight);
+    const lastVisibleLine = Math.ceil((textarea.scrollTop + textarea.clientHeight - padTop) / lineHeight);
+    const frag = document.createDocumentFragment();
+    // Matches and lines both run in text order, so one forward walk finds each match's line.
+    let lineIndex = 0;
+    let lineStart = 0;
+
+    for (const [matchIndex, matchStart] of found.starts.entries()) {
+      while (lineStart + lines[lineIndex].length < matchStart) {
+        lineStart += lines[lineIndex].length + 1;
+        lineIndex += 1;
+      }
+      if (lineIndex > lastVisibleLine) {
+        break;
+      }
+      let className = "find-match";
+      if (matchIndex === found.activeIndex) {
+        className = "find-match is-active";
+      }
+
+      const matchEnd = matchStart + found.length;
+      let segmentLine = lineIndex;
+      let segmentLineStart = lineStart;
+      let segmentStart = matchStart;
+      while (segmentStart < matchEnd) {
+        const lineText = lines[segmentLine];
+        const lineEnd = segmentLineStart + lineText.length;
+        if (segmentLine >= firstVisibleLine && segmentLine <= lastVisibleLine) {
+          const startX = measureLineX(lineText, segmentStart - segmentLineStart, charWidth, tabSize);
+          let endX = measureLineX(lineText, Math.min(matchEnd, lineEnd) - segmentLineStart, charWidth, tabSize);
+          if (matchEnd > lineEnd) {
+            endX += charWidth;
+          }
+          frag.append(h("div", {
+            class: className,
+            style: {
+              top: `${padTop + segmentLine * lineHeight - textarea.scrollTop}px`,
+              left: `${padLeft + startX - textarea.scrollLeft}px`,
+              width: `${endX - startX}px`,
+              height: `${lineHeight}px`,
+            },
+          }));
+        }
+        segmentLine += 1;
+        segmentLineStart = lineEnd + 1;
+        segmentStart = segmentLineStart;
+      }
+    }
+
+    findLayer.replaceChildren(frag);
+  }
+
+  /**
+   * Scroll the editor so the text at offset is in view. The browser does this only for the
+   * caret of a focused editor, and a find match is selected while the find box has focus.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - offset (number): Character offset into the editor text.
+   */
+  function revealOffset(offset) {
+    const before = textarea.value.slice(0, offset);
+    const lineStart = before.lastIndexOf("\n") + 1;
+    scrollLineIntoView(textarea, before.split("\n").length, getLineHeightPx());
+
+    const tabSize = getPreferences().tabSize || 4;
+    const offsetX = measureLineX(before.slice(lineStart), offset - lineStart, measureCharWidthPx(), tabSize);
+    const padLeft = parseFloat(getComputedStyle(textarea).paddingLeft) || 0;
+    const visibleWidth = textarea.clientWidth - padLeft * 2;
+    if (offsetX < textarea.scrollLeft || offsetX > textarea.scrollLeft + visibleWidth) {
+      textarea.scrollLeft = Math.max(0, offsetX - visibleWidth / 2);
     }
   }
 
@@ -548,14 +1745,142 @@ export function createPythonEditor({
   }
 
   /**
+   * Read the text, selection and extra carets as one undo state.
+   *
+   * Returns:
+   *     object: { value, start, end, cursors }, cursors null for a single caret.
+   */
+  function captureState() {
+    return {
+      value: textarea.value,
+      start: textarea.selectionStart,
+      end: textarea.selectionEnd,
+      cursors: copyCursors(cursors),
+    };
+  }
+
+  /**
+   * Keep the current state's selection and carets up to date, so undo puts the carets back
+   * where the edit began. A caret the user moved also ends the typing run: the next edit
+   * starts a new step.
+   */
+  function rememberSelection() {
+    if (textarea.value !== currentState.value) {
+      return;
+    }
+    const isSameCaret = textarea.selectionStart === currentState.start && textarea.selectionEnd === currentState.end;
+    if (isSameCaret && isSameCursorList(cursors, currentState.cursors)) {
+      return;
+    }
+    currentState.start = textarea.selectionStart;
+    currentState.end = textarea.selectionEnd;
+    currentState.cursors = copyCursors(cursors);
+    lastEditKind = "";
+  }
+
+  /**
+   * Record the edit that just changed the text as an undo step. Typing or deleting in one run,
+   * with no pause, caret move or typed space between, stays one step; so does an IME
+   * composition however long the user takes to pick a character.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - event (Event): The edit's input event; the editor's own edits carry no inputType.
+   */
+  function recordHistory(event) {
+    if (textarea.value === currentState.value) {
+      return;
+    }
+
+    let editKind = "";
+    if (event.inputType === "insertText" || event.inputType === "insertCompositionText") {
+      editKind = "type";
+    } else if (event.inputType === "deleteContentBackward" || event.inputType === "deleteContentForward") {
+      editKind = "delete";
+    }
+    const now = performance.now();
+    const isSameRun = editKind !== "" && editKind === lastEditKind
+      && (event.isComposing || now - lastEditTime < HISTORY_GROUP_MS);
+    if (!isSameRun) {
+      undoStack.push(currentState);
+      if (undoStack.length > HISTORY_LIMIT) {
+        undoStack.shift();
+      }
+    }
+    redoStack.length = 0;
+    currentState = captureState();
+    lastEditKind = editKind;
+    lastEditTime = now;
+    // A typed space or line break closes the word, so undo takes words back one at a time.
+    if (editKind === "type" && /\s$/.test(event.data || "")) {
+      lastEditKind = "";
+    }
+  }
+
+  /**
+   * Undo the last edit step.
+   */
+  function undo() {
+    moveThroughHistory(undoStack, redoStack);
+  }
+
+  /**
+   * Redo the last undone step.
+   */
+  function redo() {
+    moveThroughHistory(redoStack, undoStack);
+  }
+
+  /**
+   * Restore the newest state of one history stack and keep the current one on the other, so
+   * undo and redo mirror each other.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - sourceStack (Array<object>): Stack to restore from.
+   *         - targetStack (Array<object>): Stack that keeps the current state.
+   */
+  function moveThroughHistory(sourceStack, targetStack) {
+    if (readOnly || sourceStack.length === 0) {
+      return;
+    }
+    rememberSelection();
+    targetStack.push(currentState);
+    currentState = sourceStack.pop();
+    lastEditKind = "";
+    closePopups();
+
+    const savedTop = textarea.scrollTop;
+    const savedLeft = textarea.scrollLeft;
+    textarea.value = currentState.value;
+    textarea.setSelectionRange(currentState.start, currentState.end);
+    textarea.scrollTop = savedTop;
+    textarea.scrollLeft = savedLeft;
+    // Undo puts back the carets the edit started from, as VS Code does.
+    columnSelect = null;
+    cursors = copyCursors(currentState.cursors);
+    if (cursors) {
+      syncNativeCaret();
+    }
+    revealPrimary();
+    refreshAll();
+    if (onChange) {
+      onChange(textarea.value);
+    }
+  }
+
+  /**
    * Re-render highlighted code, active bracket hint, gutter numbers, and line markers.
    */
   function refreshAll() {
     const code = textarea.value;
     pre.innerHTML = highlightPython(code, { padNewline: true, allowUnclosedStrings: true });
 
+    if (areCursorsStale()) {
+      clearCursors();
+    }
     const pos = getCursorPosition();
-    if (!boxSel) {
+    if (!cursors) {
       cursorText.textContent = `Ln ${pos.line}, Col ${pos.column + 1}`;
     }
 
@@ -641,15 +1966,18 @@ export function createPythonEditor({
   }
 
   /**
-   * Toggle the inline Find & Replace strip.
+   * Open the find bar in mode, or close it when it is already open in that mode.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - mode (string): "find" or "replace".
    */
-  function toggleFindBar() {
-    findBar.el.hidden = !findBar.el.hidden;
-    if (!findBar.el.hidden) {
-      findBar.focusInput();
-    } else {
-      textarea.focus();
+  function toggleFindBar(mode) {
+    if (findBar.mode === mode) {
+      findBar.close();
+      return;
     }
+    findBar.open(mode);
   }
 
   /**
@@ -863,7 +2191,7 @@ export function createPythonEditor({
     // Replace the word as it is now, not as it was when the suggestions were looked up.
     const context = readCompletionContext();
     textarea.setSelectionRange(context.wordStart, textarea.selectionStart);
-    insertTextPreservingUndo(textarea, completionText);
+    replaceSelection(textarea, completionText);
     // Also cancels the lookup the insertion just scheduled, so the popup does not reopen.
     closePopups();
   }
@@ -998,55 +2326,95 @@ export function createPythonEditor({
     if (!lineNum) {
       return;
     }
-    if (breakpoints.has(lineNum)) {
-      breakpoints.delete(lineNum);
-    } else {
+    const isAdding = !breakpoints.has(lineNum);
+    if (isAdding) {
       breakpoints.add(lineNum);
+    } else {
+      breakpoints.delete(lineNum);
     }
     refreshGutterAndMarks(getCursorPosition().line);
+    if (isAdding && !REDUCED_MOTION.matches) {
+      // The dot keeps app.css's translateY(-50%), which centres it on the row, while it grows.
+      row.querySelector(".gutter-bp").animate(
+        [{ transform: "translateY(-50%) scale(0.2)" }, { transform: "translateY(-50%)" }],
+        { duration: BREAKPOINT_POP_MS, easing: EASE_OUT },
+      );
+    }
     if (onBreakpointsChange) {
       onBreakpointsChange(new Set(breakpoints));
     }
   });
 
   textarea.addEventListener("keypress", (event) => {
-    if (boxEditSuppressUntil > performance.now()) {
-      event.preventDefault();
-      return;
-    }
     if ((event.key === "Enter" || event.charCode === 13) && enterSuppressUntil > performance.now()) {
       event.preventDefault();
     }
   });
 
   textarea.addEventListener("beforeinput", (event) => {
-    if (boxEditSuppressUntil > performance.now()) {
+    // Undo and Redo from the context menu use the editor's history, as the keys do.
+    if (event.inputType === "historyUndo") {
       event.preventDefault();
+      undo();
       return;
+    }
+    if (event.inputType === "historyRedo") {
+      event.preventDefault();
+      redo();
+      return;
+    }
+    // Keyboards that send no usable keydown (phones, some IMEs outside a composition) still
+    // type at every caret.
+    if (cursors && !event.isComposing && !isApplyingMultiEdit) {
+      if (handleMultiCursorInput(event)) {
+        event.preventDefault();
+        return;
+      }
     }
     if (enterSuppressUntil > performance.now() && isNativeNewlineInput(event)) {
       event.preventDefault();
     }
   });
 
-  textarea.addEventListener("input", (event) => {
-    if (!isApplyingBoxEdit && boxEditSuppressUntil > performance.now() && boxSel) {
-      boxEditSuppressUntil = 0;
-      if (textarea.value !== boxExpectedValue) {
-        const savedTop = textarea.scrollTop;
-        const savedLeft = textarea.scrollLeft;
-        textarea.value = boxExpectedValue;
-        const tabSize = getPreferences().tabSize || 4;
-        const caretOffset = lineColToOffset(textarea.value, boxSel.focusLine, boxSel.focusCol, tabSize);
-        textarea.setSelectionRange(caretOffset, caretOffset);
-        textarea.scrollTop = savedTop;
-        textarea.scrollLeft = savedLeft;
-      }
-      refreshAll();
+  textarea.addEventListener("compositionstart", () => {
+    if (cursors) {
+      compositionBase = { value: textarea.value, cursors: copyCursors(cursors) };
+    }
+  });
+
+  textarea.addEventListener("compositionend", (event) => {
+    if (!compositionBase) {
       return;
     }
-    if (!isApplyingBoxEdit && boxSel) {
-      clearBoxSelection(false);
+    // The composed text went in at the primary caret only: put the text back as it was and
+    // type the result at every caret, as one undo step.
+    const base = compositionBase;
+    compositionBase = null;
+    const savedTop = textarea.scrollTop;
+    const savedLeft = textarea.scrollLeft;
+    textarea.value = base.value;
+    textarea.scrollTop = savedTop;
+    textarea.scrollLeft = savedLeft;
+    cursors = base.cursors;
+    if (event.data) {
+      typeIntoCursors(event.data, false);
+      return;
+    }
+    commitCursors();
+  });
+
+  textarea.addEventListener("input", (event) => {
+    if (cursors && !isApplyingMultiEdit) {
+      // While composing, the text shows at the primary caret until compositionend spreads it;
+      // an input event echoing an edit already spread (Firefox sends one) changes nothing.
+      if (compositionBase || textarea.value === cursorsValue) {
+        refreshAll();
+        return;
+      }
+      clearCursors();
+    }
+    if (!isApplyingMultiEdit) {
+      columnSelect = null;
     }
     if (enterSuppressUntil > performance.now() && isNativeNewlineInput(event)) {
       const pos = textarea.selectionStart;
@@ -1055,12 +2423,13 @@ export function createPythonEditor({
       }
       enterSuppressUntil = 0;
     }
+    recordHistory(event);
     refreshAll();
     if (onChange) {
       onChange(textarea.value);
     }
     clearTimeout(acTimer);
-    if (!isApplyingBoxEdit) {
+    if (!isApplyingMultiEdit) {
       refilterCompletionPopup();
       acTimer = setTimeout(() => triggerAutocomplete(false), AUTOCOMPLETE_DELAY_MS);
     }
@@ -1068,27 +2437,52 @@ export function createPythonEditor({
 
   textarea.addEventListener("pointerdown", (event) => {
     closePopups();
-    if (event.button === 0 && event.altKey && !event.ctrlKey && !event.metaKey) {
-      event.preventDefault();
-      textarea.focus({ preventScroll: true });
-      const pt = clientPointToGrid(event.clientX, event.clientY);
-      boxSel = {
-        anchorLine: pt.line,
-        anchorCol: pt.col,
-        focusLine: pt.line,
-        focusCol: pt.col,
-      };
-      isBoxDragging = true;
-      renderBoxSelection();
+    const isAltPress = event.button === 0 && event.altKey && !event.ctrlKey && !event.metaKey;
+    if (!isAltPress && event.button !== 1) {
+      // A plain click puts the one caret where it lands; Shift+click grows the primary's selection.
+      if (cursors) {
+        keepPrimaryCursor();
+      }
+      columnSelect = null;
       return;
     }
-    if (boxSel) {
-      clearBoxSelection(false);
+
+    // The middle button's mousedown is cancelled instead (below): that is what stops autoscroll.
+    if (isAltPress) {
+      event.preventDefault();
+    }
+    textarea.focus({ preventScroll: true });
+    const point = clientPointToGrid(event.clientX, event.clientY);
+    isColumnDragging = true;
+    editorBox.classList.add("is-column-dragging");
+    if (isAltPress && event.shiftKey) {
+      // Shift+Alt+click: a column from the selection's anchor to the click, as in VS Code.
+      // After Ctrl+A the anchor is the top of the file, so clicking at the start of the last
+      // line puts a caret at the start of every line.
+      if (!columnSelect) {
+        columnSelect = startColumnSelect();
+      }
+      columnSelect.toLine = point.line;
+      columnSelect.toCol = point.col;
+      applyColumnSelect();
+      return;
+    }
+    // Alt or the middle button alone: a click adds a caret (Alt) or moves it (middle button),
+    // a drag selects a column.
+    pressPoint = point;
+    pressOffset = getOffsetAtClientPoint(event.clientX, event.clientY);
+    isMiddlePress = event.button === 1;
+  });
+
+  // The middle button selects a column, so it must not start the browser's autoscroll.
+  textarea.addEventListener("mousedown", (event) => {
+    if (event.button === 1) {
+      event.preventDefault();
     }
   });
 
-  const onBoxPointerMove = (event) => {
-    if (!isBoxDragging || !boxSel) {
+  const onColumnPointerMove = (event) => {
+    if (!isColumnDragging) {
       return;
     }
     event.preventDefault();
@@ -1104,88 +2498,80 @@ export function createPythonEditor({
     } else if (event.clientX > boxRect.right - edgeMargin) {
       textarea.scrollLeft += 16;
     }
-    const pt = clientPointToGrid(event.clientX, event.clientY);
-    boxSel.focusLine = pt.line;
-    boxSel.focusCol = pt.col;
-    renderBoxSelection();
-  };
 
-  const onBoxPointerUp = () => {
-    if (!isBoxDragging) {
+    const point = clientPointToGrid(event.clientX, event.clientY);
+    if (pressPoint) {
+      if (point.line === pressPoint.line && point.col === pressPoint.col) {
+        return;
+      }
+      columnSelect = { fromLine: pressPoint.line, fromCol: pressPoint.col, toLine: point.line, toCol: point.col };
+      pressPoint = null;
+    } else if (!columnSelect || (point.line === columnSelect.toLine && point.col === columnSelect.toCol)) {
       return;
     }
-    isBoxDragging = false;
-    editorBox.classList.remove("is-box-dragging");
-    if (boxSel && boxSel.anchorLine === boxSel.focusLine && boxSel.anchorCol === boxSel.focusCol) {
-      clearBoxSelection(true);
-      return;
-    }
-    renderBoxSelection();
+    columnSelect.toLine = point.line;
+    columnSelect.toCol = point.col;
+    applyColumnSelect();
   };
 
-  window.addEventListener("pointermove", onBoxPointerMove);
-  window.addEventListener("pointerup", onBoxPointerUp);
-  window.addEventListener("pointercancel", onBoxPointerUp);
+  const onColumnPointerUp = () => {
+    if (!isColumnDragging) {
+      return;
+    }
+    isColumnDragging = false;
+    editorBox.classList.remove("is-column-dragging");
+    if (!pressPoint) {
+      return;
+    }
+    pressPoint = null;
+    if (!isMiddlePress) {
+      toggleCursorAt(pressOffset);
+      return;
+    }
+    if (cursors) {
+      clearCursors();
+    }
+    setNativeSelection({ anchor: pressOffset, head: pressOffset });
+    showCaretStatus();
+    refreshGutterAndMarks(getCursorPosition().line);
+    rememberSelection();
+  };
+
+  window.addEventListener("pointermove", onColumnPointerMove);
+  window.addEventListener("pointerup", onColumnPointerUp);
+  window.addEventListener("pointercancel", onColumnPointerUp);
 
   textarea.addEventListener("copy", (event) => {
-    if (!boxSel) {
+    if (!cursors) {
       return;
     }
     event.preventDefault();
-    event.clipboardData.setData("text/plain", getBoxSelectedText());
+    event.clipboardData.setData("text/plain", copyFromCursors());
   });
 
   textarea.addEventListener("cut", (event) => {
-    if (!boxSel || readOnly) {
+    if (!cursors || readOnly) {
       return;
     }
     event.preventDefault();
-    event.clipboardData.setData("text/plain", getBoxSelectedText());
-    const rect = getBoxRect(boxSel);
-    if (rect.endCol > rect.startCol) {
-      applyBoxEdit((lineText, charStart, charEnd) => {
-        return lineText.slice(0, charStart) + lineText.slice(charEnd);
-      }, rect.startCol);
-    }
+    event.clipboardData.setData("text/plain", cutFromCursors());
   });
 
   textarea.addEventListener("paste", (event) => {
-    if (!boxSel || readOnly) {
+    if (!cursors || readOnly) {
       return;
     }
     event.preventDefault();
-    const rawPaste = (event.clipboardData.getData("text/plain") || "").replace(/\r\n/g, "\n");
-    const pasteLines = rawPaste.split("\n");
-    const rect = getBoxRect(boxSel);
-    const tabSize = getPreferences().tabSize || 4;
-    const isSingleLinePaste = pasteLines.length === 1;
-    let nextCol = rect.startCol;
-    if (isSingleLinePaste) {
-      nextCol = rect.startCol + pasteLines[0].length;
-    }
-    applyBoxEdit((lineText, charStart, charEnd, startCol, _endCol, relIdx) => {
-      let piece = "";
-      if (isSingleLinePaste) {
-        piece = pasteLines[0];
-      } else if (relIdx < pasteLines.length) {
-        piece = pasteLines[relIdx];
-      }
-      const lineVisualEnd = charIndexToVisualCol(lineText, charStart, tabSize);
-      let padding = "";
-      if (lineVisualEnd < startCol) {
-        padding = " ".repeat(startCol - lineVisualEnd);
-      }
-      return lineText.slice(0, charStart) + padding + piece + lineText.slice(charEnd);
-    }, nextCol);
+    pasteIntoCursors((event.clipboardData.getData("text/plain") || "").replace(/\r\n?/g, "\n"));
   });
 
   textarea.addEventListener("scroll", syncScroll);
   textarea.addEventListener("click", () => {
+    rememberSelection();
     closePopups();
     refreshAll();
   });
   textarea.addEventListener("keyup", (event) => {
-    boxEditSuppressUntil = 0;
     if (event.key === "Enter") {
       enterSuppressUntil = 0;
     }
@@ -1199,13 +2585,31 @@ export function createPythonEditor({
   });
   textarea.addEventListener("blur", () => {
     enterSuppressUntil = 0;
-    boxEditSuppressUntil = 0;
     editorBox.classList.remove("focus");
     refreshAll();
   });
 
   textarea.addEventListener("keydown", (event) => {
-    boxEditSuppressUntil = 0;
+    rememberSelection();
+    // Only Shift+Alt+arrows go on growing a column selection; any other key ends it, except a
+    // modifier pressed on the way to one.
+    const isColumnKey = event.altKey && event.shiftKey && ARROW_KEYS.has(event.key);
+    if (!isColumnKey && !MODIFIER_KEYS.has(event.key)) {
+      columnSelect = null;
+    }
+    // event.key, not event.code, so Ctrl+Z follows the letter printed on the key on any layout.
+    const letterKey = event.key.toLowerCase();
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && letterKey === "z") {
+      event.preventDefault();
+      undo();
+      return;
+    }
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && letterKey === "y") {
+      event.preventDefault();
+      redo();
+      return;
+    }
+
     if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
       event.preventDefault();
       closePopups();
@@ -1237,21 +2641,28 @@ export function createPythonEditor({
           findBar.findNext();
         }
       } else {
-        toggleFindBar();
+        findBar.open("find");
       }
       return;
     }
 
     if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.code === "KeyF") {
       event.preventDefault();
-      toggleFindBar();
+      findBar.open("find");
       return;
     }
 
-    if (event.key === "Escape") {
-      if (boxSel) {
+    // Also keeps Chrome's Ctrl+H from opening the browser history over the editor.
+    if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.code === "KeyH") {
+      event.preventDefault();
+      findBar.open("replace");
+      return;
+    }
+
+    if (event.key === "Escape" && !event.isComposing) {
+      if (cursors) {
         event.preventDefault();
-        clearBoxSelection(true);
+        keepPrimaryCursor();
         return;
       }
       if (activeAcPopup || activeDocPopup) {
@@ -1259,91 +2670,52 @@ export function createPythonEditor({
         closePopups();
         return;
       }
-      if (!findBar.el.hidden) {
+      if (findBar.mode !== "") {
         event.preventDefault();
-        findBar.el.hidden = true;
+        findBar.close();
         return;
       }
     }
 
-    if (event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey && !readOnly) {
-      if (event.key === "ArrowUp" || event.key === "ArrowDown" || event.key === "ArrowLeft" || event.key === "ArrowRight") {
-        event.preventDefault();
-        stepBoxSelectionWithKey(event.key);
-        return;
-      }
+    // Shift+Alt+arrows select a column, growing from the selection's anchor; VS Code's own
+    // Ctrl+Shift+Alt+arrows do the same.
+    if (isColumnKey) {
+      event.preventDefault();
+      stepColumnSelect(event.key);
+      return;
     }
 
-    if (boxSel && !readOnly) {
-      const rect = getBoxRect(boxSel);
-      const tabSize = getPreferences().tabSize || 4;
-      if (event.key === "Backspace") {
+    // Ctrl+Alt+Up / Down add a caret on the line above / below every caret, as in VS Code.
+    if ((event.ctrlKey || event.metaKey) && event.altKey && !event.shiftKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+      event.preventDefault();
+      let lineDelta = -1;
+      if (event.key === "ArrowDown") {
+        lineDelta = 1;
+      }
+      addCursorsVertically(lineDelta);
+      return;
+    }
+
+    // Shift+Alt+I: a caret at the end of every selected line, as in VS Code.
+    if (event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey && event.code === "KeyI") {
+      event.preventDefault();
+      addCursorsToLineEnds();
+      return;
+    }
+
+    if (cursors) {
+      if (handleMultiCursorKey(event)) {
         event.preventDefault();
-        if (rect.endCol > rect.startCol) {
-          applyBoxEdit((lineText, charStart, charEnd) => {
-            return lineText.slice(0, charStart) + lineText.slice(charEnd);
-          }, rect.startCol);
-        } else if (rect.startCol > 0) {
-          applyBoxEdit((lineText, charStart, _charEnd, startCol) => {
-            const curVisual = charIndexToVisualCol(lineText, charStart, tabSize);
-            if (curVisual < startCol || charStart === 0) {
-              return lineText;
-            }
-            return lineText.slice(0, charStart - 1) + lineText.slice(charStart);
-          }, rect.startCol - 1);
-        }
         return;
       }
-
-      if (event.key === "Delete") {
-        event.preventDefault();
-        if (rect.endCol > rect.startCol) {
-          applyBoxEdit((lineText, charStart, charEnd) => {
-            return lineText.slice(0, charStart) + lineText.slice(charEnd);
-          }, rect.startCol);
-        } else {
-          applyBoxEdit((lineText, charStart) => {
-            if (charStart >= lineText.length) {
-              return lineText;
-            }
-            return lineText.slice(0, charStart) + lineText.slice(charStart + 1);
-          }, rect.startCol);
-        }
-        return;
-      }
-
-      if (event.key === "Tab" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
-        event.preventDefault();
-        const spaces = " ".repeat(tabSize);
-        applyBoxEdit((lineText, charStart, charEnd, startCol) => {
-          const curVisual = charIndexToVisualCol(lineText, charStart, tabSize);
-          let padding = "";
-          if (curVisual < startCol) {
-            padding = " ".repeat(startCol - curVisual);
-          }
-          return lineText.slice(0, charStart) + padding + spaces + lineText.slice(charEnd);
-        }, rect.startCol + tabSize);
-        return;
-      }
-
-      if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.isComposing && event.key.length === 1) {
-        event.preventDefault();
-        const typedChar = event.key;
-        applyBoxEdit((lineText, charStart, charEnd, startCol) => {
-          const curVisual = charIndexToVisualCol(lineText, charStart, tabSize);
-          let padding = "";
-          if (curVisual < startCol) {
-            padding = " ".repeat(startCol - curVisual);
-          }
-          return lineText.slice(0, charStart) + padding + typedChar + lineText.slice(charEnd);
-        }, rect.startCol + 1);
-        return;
-      }
-
-      if (!event.altKey && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
-        if (event.key === "ArrowUp" || event.key === "ArrowDown" || event.key === "ArrowLeft" || event.key === "ArrowRight" || event.key === "Home" || event.key === "End") {
-          clearBoxSelection(true);
-        }
+      // Page moves, Ctrl+Home / End, Ctrl+Up / Down and Ctrl+A act on the primary caret alone,
+      // as the textarea does them.
+      const isCtrl = event.ctrlKey || event.metaKey;
+      const isPageKey = event.key === "PageUp" || event.key === "PageDown";
+      const isCtrlJump = isCtrl && !event.altKey
+        && (event.key === "Home" || event.key === "End" || event.key === "ArrowUp" || event.key === "ArrowDown" || letterKey === "a");
+      if (isPageKey || isCtrlJump) {
+        keepPrimaryCursor();
       }
     }
 
@@ -1453,8 +2825,12 @@ export function createPythonEditor({
       enterSuppressUntil = performance.now() + 80;
     }
     // Auto-pairs, Enter between brackets and Tab place the caret after their edit, so the input
-    // event's refresh drew the caret line and Ln/Col one step early.
+    // event's refresh drew the caret line and Ln/Col one step early. The undo state takes that
+    // caret too, without counting it as a move that ends the typing run.
     if (event.defaultPrevented) {
+      if (textarea.value === currentState.value) {
+        currentState = captureState();
+      }
       refreshAll();
     }
   });
@@ -1470,14 +2846,14 @@ export function createPythonEditor({
   };
   document.addEventListener("pointerdown", onDocPointerDown);
 
-  let boxResizeObserver = null;
+  let cursorResizeObserver = null;
   if (typeof ResizeObserver !== "undefined") {
-    boxResizeObserver = new ResizeObserver(() => {
-      if (boxSel) {
-        renderBoxSelection();
+    cursorResizeObserver = new ResizeObserver(() => {
+      if (cursors) {
+        renderCursors();
       }
     });
-    boxResizeObserver.observe(editorBox);
+    cursorResizeObserver.observe(editorBox);
   }
 
   let cleanupViewport = null;
@@ -1508,8 +2884,13 @@ export function createPythonEditor({
       return textarea.value;
     },
     set value(nextValue) {
-      clearBoxSelection(false);
+      clearCursors();
       textarea.value = nextValue;
+      // Another document: its undo steps start fresh.
+      undoStack.length = 0;
+      redoStack.length = 0;
+      currentState = captureState();
+      lastEditKind = "";
       curStepLine = null;
       prevStepLine = null;
       errorLine = null;
@@ -1558,9 +2939,8 @@ export function createPythonEditor({
     formatCode() {
       return formatDocument();
     },
-    openFindBar() {
-      findBar.el.hidden = false;
-      findBar.focusInput();
+    openFindBar(mode = "find") {
+      findBar.open(mode);
     },
     focus() {
       textarea.focus();
@@ -1568,13 +2948,13 @@ export function createPythonEditor({
     destroy() {
       clearTimeout(acTimer);
       closePopups();
-      clearBoxSelection(false);
+      clearCursors();
       document.removeEventListener("pointerdown", onDocPointerDown);
-      window.removeEventListener("pointermove", onBoxPointerMove);
-      window.removeEventListener("pointerup", onBoxPointerUp);
-      window.removeEventListener("pointercancel", onBoxPointerUp);
-      if (boxResizeObserver) {
-        boxResizeObserver.disconnect();
+      window.removeEventListener("pointermove", onColumnPointerMove);
+      window.removeEventListener("pointerup", onColumnPointerUp);
+      window.removeEventListener("pointercancel", onColumnPointerUp);
+      if (cursorResizeObserver) {
+        cursorResizeObserver.disconnect();
       }
       if (cleanupViewport) {
         cleanupViewport();
@@ -1589,10 +2969,12 @@ export function createPythonEditor({
  * Parameters:
  *     Mandatory:
  *         - textarea (HTMLTextAreaElement): Controlled editor textarea.
+ *         - undo (Function): The editor's undo.
+ *         - redo (Function): The editor's redo.
  * Returns:
  *     HTMLElement: Accessory bar element.
  */
-function createMobileKeybar(textarea) {
+function createMobileKeybar(textarea, undo, redo) {
   const bar = h("div", { class: "mobile-keybar", role: "toolbar", "aria-label": "Python quick keys" });
 
   for (const eachKey of QUICK_KEYS) {
@@ -1611,11 +2993,11 @@ function createMobileKeybar(textarea) {
         } else if (eachKey.action === "outdent") {
           handleTabIndent(textarea, true);
         } else if (eachKey.action === "undo") {
-          document.execCommand("undo");
+          undo();
         } else if (eachKey.action === "redo") {
-          document.execCommand("redo");
+          redo();
         } else if (eachKey.insert) {
-          insertTextPreservingUndo(textarea, eachKey.insert);
+          replaceSelection(textarea, eachKey.insert);
           if (eachKey.cursorOffset) {
             const nextPos = textarea.selectionStart + eachKey.cursorOffset;
             textarea.setSelectionRange(nextPos, nextPos);
@@ -1630,144 +3012,540 @@ function createMobileKeybar(textarea) {
 }
 
 /**
- * Create the collapsible inline Find & Replace toolbar.
+ * Create the inline Find & Replace bar. Matches are counted on the editor's text each time the
+ * editor redraws, and the editor's selection marks the current match, so the count and the
+ * highlights never go stale while the code changes. The bar never moves focus into the code:
+ * typing or Backspace in its boxes stays there.
  *
  * Parameters:
  *     Mandatory:
  *         - textarea (HTMLTextAreaElement): Editor textarea.
- *         - onUpdated (Function): Refresh callback after text replacement.
+ *         - readOnly (boolean): A read-only editor can find but not replace.
+ *         - onUpdated (Function): Redraws the editor, match highlights included.
+ *         - revealOffset (Function): Scrolls the editor so a text offset is in view.
  * Returns:
- *     object: { el, focusInput }.
+ *     object: { el, mode, open, close, findNext, findPrev, hasQuery, refresh }; mode is "find",
+ *         "replace", or "" while the bar is closed.
  */
-function createFindBar(textarea, onUpdated) {
-  const findInput = h("input", { type: "text", placeholder: "Find...", "aria-label": "Find text" });
-  const replaceInput = h("input", { type: "text", placeholder: "Replace...", "aria-label": "Replace text" });
-  const countLabel = h("span", { class: "find-count" }, "");
-
-  const findNext = () => {
-    const query = findInput.value;
-    if (!query) {
-      countLabel.textContent = "";
-      return;
-    }
-    const text = textarea.value;
-    let total = 0;
-    let searchPos = text.indexOf(query);
-    while (searchPos !== -1) {
-      total += 1;
-      searchPos = text.indexOf(query, searchPos + query.length);
-    }
-    countLabel.textContent = `${total} matches`;
-    if (total === 0) {
-      return;
-    }
-    let nextPos = text.indexOf(query, textarea.selectionEnd);
-    if (nextPos === -1) {
-      nextPos = text.indexOf(query, 0);
-    }
-    if (nextPos !== -1) {
-      textarea.focus();
-      textarea.setSelectionRange(nextPos, nextPos + query.length);
-    }
-  };
-
-  const replaceOne = () => {
-    const query = findInput.value;
-    if (!query) {
-      return;
-    }
-    const selected = textarea.value.slice(textarea.selectionStart, textarea.selectionEnd);
-    if (selected === query) {
-      insertTextPreservingUndo(textarea, replaceInput.value);
-      onUpdated();
-    }
-    findNext();
-  };
-
-  const replaceAll = () => {
-    const query = findInput.value;
-    if (!query) {
-      return;
-    }
-    const nextValue = textarea.value.split(query).join(replaceInput.value);
-    textarea.select();
-    insertTextPreservingUndo(textarea, nextValue);
-    onUpdated();
-    countLabel.textContent = "Replaced all";
-  };
-
+function createFindBar(textarea, readOnly, onUpdated, revealOffset) {
+  const findInput = createFindField("Find", "Find text; Shift+Enter adds a line break");
+  const replaceInput = createFindField("Replace", "Replace with; Shift+Enter adds a line break");
+  const countLabel = h("span", { class: "find-count", "aria-live": "polite" });
+  // display: contents, so both rows share one grid and the two boxes line up.
+  const replaceRow = h("div", { class: "find-replace-row", hidden: true },
+    replaceInput,
+    h("div", { class: "find-controls" },
+      h("button", { type: "button", class: "btn btn-sm", title: "Replace (Enter)", onclick: replaceOne }, "Replace"),
+      h("button", { type: "button", class: "btn btn-sm", title: "Replace all (Ctrl+Alt+Enter)", onclick: replaceAll }, "All")));
   const bar = h("div", { class: "find-bar", hidden: true },
     findInput,
-    replaceInput,
-    countLabel,
-    h("button", { type: "button", class: "btn btn-sm", onclick: findNext }, "Next"),
-    h("button", { type: "button", class: "btn btn-sm", onclick: replaceOne }, "Replace"),
-    h("button", { type: "button", class: "btn btn-sm", onclick: replaceAll }, "All"),
-    h("button", {
-      type: "button",
-      class: "btn btn-sm btn-icon",
-      "aria-label": "Close find bar",
-      onclick: () => {
-        bar.hidden = true;
-        textarea.focus();
-      },
-    }, icon("close", 15)));
+    h("div", { class: "find-controls" },
+      countLabel,
+      h("button", {
+        type: "button",
+        class: "btn btn-sm btn-icon",
+        "aria-label": "Previous match (Shift+F3)",
+        title: "Previous match (Shift+F3)",
+        onclick: findPrev,
+      }, icon("up", 15)),
+      h("button", {
+        type: "button",
+        class: "btn btn-sm btn-icon",
+        "aria-label": "Next match (Enter)",
+        title: "Next match (Enter)",
+        onclick: findNext,
+      }, icon("down", 15)),
+      h("button", {
+        type: "button",
+        class: "btn btn-sm btn-icon",
+        "aria-label": "Close find bar (Escape)",
+        title: "Close (Escape)",
+        onclick: close,
+      }, icon("close", 15))),
+    replaceRow);
 
-  const findPrev = () => {
+  let cachedText = null;
+  let cachedQuery = "";
+  let cachedStarts = [];
+
+  /**
+   * Offsets of every match of the find text in the editor, in order and not overlapping.
+   * Counted again only when the text or the query changed since the last call.
+   *
+   * Returns:
+   *     Array<number>: Start offsets; empty for an empty query.
+   */
+  function getMatchStarts() {
+    const text = textarea.value;
+    const query = findInput.value;
+    if (text === cachedText && query === cachedQuery) {
+      return cachedStarts;
+    }
+    cachedText = text;
+    cachedQuery = query;
+    cachedStarts = [];
+    if (!query) {
+      return cachedStarts;
+    }
+
+    let position = text.indexOf(query);
+    while (position !== -1) {
+      cachedStarts.push(position);
+      position = text.indexOf(query, position + query.length);
+    }
+    return cachedStarts;
+  }
+
+  /**
+   * Count the matches on the current text, update the count label, and say which match the
+   * editor's selection is on.
+   *
+   * Returns:
+   *     object: { starts, length, activeIndex }; activeIndex is -1 when no match is selected.
+   */
+  function refresh() {
+    const starts = getMatchStarts();
+    const length = findInput.value.length;
+    let activeIndex = -1;
+    if (length > 0 && textarea.selectionEnd - textarea.selectionStart === length) {
+      activeIndex = starts.indexOf(textarea.selectionStart);
+    }
+
+    let label = "";
+    if (length > 0 && starts.length === 0) {
+      label = "No results";
+    } else if (activeIndex >= 0) {
+      label = `${activeIndex + 1} of ${starts.length}`;
+    } else if (starts.length === 1) {
+      label = "1 result";
+    } else if (starts.length > 1) {
+      label = `${starts.length} results`;
+    }
+    countLabel.textContent = label;
+    return { starts, length, activeIndex };
+  }
+
+  /**
+   * Select one match in the editor and scroll it into view, leaving focus where it is.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - start (number): Offset of the match.
+   */
+  function selectMatch(start) {
+    textarea.setSelectionRange(start, start + findInput.value.length);
+    revealOffset(start);
+    onUpdated();
+  }
+
+  /**
+   * Select the first match at or after offset, wrapping to the top of the file.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - offset (number): Text offset to search from.
+   */
+  function selectFirstMatchFrom(offset) {
+    const starts = getMatchStarts();
+    let target = starts.find((eachStart) => eachStart >= offset);
+    if (target === undefined) {
+      target = starts[0];
+    }
+    if (target === undefined) {
+      onUpdated();
+      return;
+    }
+    selectMatch(target);
+  }
+
+  /**
+   * Select the match after the editor's selection.
+   */
+  function findNext() {
+    selectFirstMatchFrom(textarea.selectionEnd);
+  }
+
+  /**
+   * Select the match before the editor's selection, wrapping to the end of the file.
+   */
+  function findPrev() {
+    const starts = getMatchStarts();
+    let target = starts.findLast((eachStart) => eachStart < textarea.selectionStart);
+    if (target === undefined) {
+      target = starts.at(-1);
+    }
+    if (target === undefined) {
+      onUpdated();
+      return;
+    }
+    selectMatch(target);
+  }
+
+  /**
+   * Replace the selected match, then select the next one.
+   */
+  function replaceOne() {
     const query = findInput.value;
     if (!query) {
-      countLabel.textContent = "";
       return;
     }
-    const text = textarea.value;
-    let total = 0;
-    let searchPos = text.indexOf(query);
-    while (searchPos !== -1) {
-      total += 1;
-      searchPos = text.indexOf(query, searchPos + query.length);
+    const start = textarea.selectionStart;
+    const end = textarea.selectionEnd;
+    if (textarea.value.slice(start, end) === query) {
+      replaceTextRange(textarea, start, end, replaceInput.value);
     }
-    countLabel.textContent = `${total} matches`;
-    if (total === 0) {
-      return;
-    }
-    let searchFrom = textarea.selectionStart - 1;
-    let prevPos = -1;
-    if (searchFrom >= 0) {
-      prevPos = text.lastIndexOf(query, searchFrom);
-    }
-    if (prevPos === -1) {
-      prevPos = text.lastIndexOf(query);
-    }
-    if (prevPos !== -1) {
-      textarea.focus();
-      textarea.setSelectionRange(prevPos, prevPos + query.length);
-    }
-  };
+    findNext();
+  }
 
-  findInput.addEventListener("input", findNext);
-  findInput.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
+  /**
+   * Replace every match as one undo step.
+   */
+  function replaceAll() {
+    const total = getMatchStarts().length;
+    if (total === 0) {
+      onUpdated();
+      return;
+    }
+
+    const caret = textarea.selectionStart;
+    const nextValue = textarea.value.split(findInput.value).join(replaceInput.value);
+    replaceTextRange(textarea, 0, textarea.value.length, nextValue);
+    const nextCaret = Math.min(caret, textarea.value.length);
+    textarea.setSelectionRange(nextCaret, nextCaret);
+    onUpdated();
+    let message = `Replaced ${total} matches`;
+    if (total === 1) {
+      message = "Replaced 1 match";
+    }
+    toast(message);
+  }
+
+  /**
+   * Show the bar, with the replace row only in "replace" mode.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - mode (string): "find" or "replace".
+   */
+  function showMode(mode) {
+    bar.hidden = false;
+    replaceRow.hidden = readOnly || mode !== "replace";
+  }
+
+  /**
+   * Open the bar from the editor, starting the search from the selected text.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - mode (string): "find" or "replace".
+   */
+  function open(mode) {
+    const selected = textarea.value.slice(textarea.selectionStart, textarea.selectionEnd);
+    if (selected && selected.length <= FIND_SEED_MAX_LENGTH) {
+      findInput.value = selected;
+      fitRows(findInput);
+    }
+    showMode(mode);
+    findInput.focus();
+    findInput.select();
+    onUpdated();
+  }
+
+  /**
+   * Close the bar and return to the code, with the last match selected.
+   */
+  function close() {
+    bar.hidden = true;
+    textarea.focus();
+    onUpdated();
+  }
+
+  findInput.addEventListener("input", () => {
+    fitRows(findInput);
+    // From the selection's start, so a match still fits as the query grows or shrinks.
+    selectFirstMatchFrom(textarea.selectionStart);
+  });
+  replaceInput.addEventListener("input", () => fitRows(replaceInput));
+
+  bar.addEventListener("keydown", (event) => {
+    // Enter while an IME is composing picks a character; it is not a search.
+    if (event.isComposing) {
+      return;
+    }
+    const isModifier = event.ctrlKey || event.metaKey;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      close();
+      return;
+    }
+    if (event.key === "F3") {
       event.preventDefault();
       if (event.shiftKey) {
         findPrev();
       } else {
         findNext();
       }
+      return;
+    }
+    if (isModifier && !event.altKey && !event.shiftKey && event.code === "KeyF") {
+      event.preventDefault();
+      showMode("find");
+      findInput.focus();
+      findInput.select();
+      return;
+    }
+    if (isModifier && !event.altKey && !event.shiftKey && event.code === "KeyH") {
+      event.preventDefault();
+      showMode("replace");
+      replaceInput.focus();
+      replaceInput.select();
+      return;
+    }
+
+    // Shift+Enter is left to the box, which types a line break into the search.
+    if (event.key !== "Enter" || event.shiftKey) {
+      return;
+    }
+    if (event.target === findInput) {
+      event.preventDefault();
+      findNext();
+    } else if (event.target === replaceInput) {
+      event.preventDefault();
+      if (isModifier && event.altKey) {
+        replaceAll();
+      } else {
+        replaceOne();
+      }
     }
   });
 
   return {
     el: bar,
-    focusInput() {
-      findInput.focus();
-      findInput.select();
+    get mode() {
+      if (bar.hidden) {
+        return "";
+      }
+      if (replaceRow.hidden) {
+        return "find";
+      }
+      return "replace";
     },
+    open,
+    close,
     findNext,
     findPrev,
     hasQuery() {
       return Boolean(findInput.value);
     },
+    refresh,
   };
+}
+
+/**
+ * Create a find or replace box: a one-row textarea, so a search can hold line breaks.
+ *
+ * Parameters:
+ *     Mandatory:
+ *         - placeholder (string): Hint shown while empty.
+ *         - label (string): Accessible name.
+ * Returns:
+ *     HTMLTextAreaElement: The box.
+ */
+function createFindField(placeholder, label) {
+  return h("textarea", {
+    class: "find-field",
+    rows: 1,
+    wrap: "off",
+    spellcheck: "false",
+    autocapitalize: "off",
+    autocomplete: "off",
+    placeholder,
+    "aria-label": label,
+  });
+}
+
+/**
+ * Give a find or replace box one row per line of its text, up to FIND_MAX_ROWS.
+ *
+ * Parameters:
+ *     Mandatory:
+ *         - field (HTMLTextAreaElement): The box to resize.
+ */
+function fitRows(field) {
+  field.rows = Math.min(field.value.split("\n").length, FIND_MAX_ROWS);
+}
+
+/**
+ * Replace a range of the editor text without moving focus or scrolling, as one undo step.
+ *
+ * Parameters:
+ *     Mandatory:
+ *         - textarea (HTMLTextAreaElement): Editor textarea.
+ *         - start (number): First offset to replace.
+ *         - end (number): Offset after the last one to replace.
+ *         - text (string): Replacement; it may hold line breaks.
+ */
+function replaceTextRange(textarea, start, end, text) {
+  const savedTop = textarea.scrollTop;
+  const savedLeft = textarea.scrollLeft;
+  textarea.setRangeText(text, start, end, "end");
+  textarea.scrollTop = savedTop;
+  textarea.scrollLeft = savedLeft;
+  textarea.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+/**
+ * Start of a caret's selection: the smaller of its anchor and head.
+ *
+ * Parameters:
+ *     Mandatory:
+ *         - cursor (object): { anchor, head }.
+ * Returns:
+ *     number: Text offset.
+ */
+function getCursorStart(cursor) {
+  return Math.min(cursor.anchor, cursor.head);
+}
+
+/**
+ * End of a caret's selection: the larger of its anchor and head.
+ *
+ * Parameters:
+ *     Mandatory:
+ *         - cursor (object): { anchor, head }.
+ * Returns:
+ *     number: Text offset.
+ */
+function getCursorEnd(cursor) {
+  return Math.max(cursor.anchor, cursor.head);
+}
+
+/**
+ * Visual column after one character, counted as VS Code counts them: a tab runs to the next
+ * tab stop, a wide character (Chinese, Japanese, Korean, full-width forms) takes two.
+ *
+ * Parameters:
+ *     Mandatory:
+ *         - charCode (number): The character's UTF-16 code.
+ *         - col (number): Visual column before it.
+ *         - tabSize (number): Tab stop width in spaces.
+ * Returns:
+ *     number: Visual column after it.
+ */
+function getNextVisualCol(charCode, col, tabSize) {
+  if (charCode === 9) {
+    return col + tabSize - (col % tabSize);
+  }
+  const isWide = (charCode >= 0x2e80 && charCode <= 0xd7af)
+    || (charCode >= 0xf900 && charCode <= 0xfaff)
+    || (charCode >= 0xff01 && charCode <= 0xff5e);
+  if (isWide) {
+    return col + 2;
+  }
+  return col + 1;
+}
+
+/**
+ * Carets in text order, as a new list; the one given keeps its order (the primary first).
+ *
+ * Parameters:
+ *     Mandatory:
+ *         - cursorList (Array<object>): Carets as { anchor, head }.
+ * Returns:
+ *     Array<object>: The same caret objects, sorted by where their selections start.
+ */
+function sortCursors(cursorList) {
+  return cursorList.toSorted((first, second) => getCursorStart(first) - getCursorStart(second));
+}
+
+/**
+ * Sort a character for word-wise moves.
+ *
+ * Parameters:
+ *     Mandatory:
+ *         - char (string): One character.
+ * Returns:
+ *     string: "word" (letters, digits, _), "space" (space, tab), "line" (line break) or "other".
+ */
+function getCharKind(char) {
+  if (char === "\n") {
+    return "line";
+  }
+  if (char === " " || char === "\t") {
+    return "space";
+  }
+  if (/[\p{L}\p{N}_]/u.test(char)) {
+    return "word";
+  }
+  return "other";
+}
+
+/**
+ * Where Ctrl+Left lands: the start of the word, or run of punctuation, before offset,
+ * skipping spaces; from a line start, the end of the line above.
+ *
+ * Parameters:
+ *     Mandatory:
+ *         - text (string): The editor text.
+ *         - offset (number): Where the caret is.
+ * Returns:
+ *     number: Text offset.
+ * Example:
+ *     "total = price|" -> "total = |price"
+ */
+function findWordStartLeft(text, offset) {
+  let index = offset;
+  while (index > 0 && getCharKind(text[index - 1]) === "space") {
+    index -= 1;
+  }
+  if (index === 0) {
+    return 0;
+  }
+  const kind = getCharKind(text[index - 1]);
+  if (kind === "line") {
+    if (index === offset) {
+      return index - 1;
+    }
+    return index;
+  }
+  while (index > 0 && getCharKind(text[index - 1]) === kind) {
+    index -= 1;
+  }
+  return index;
+}
+
+/**
+ * Where Ctrl+Right lands: the end of the word, or run of punctuation, after offset, skipping
+ * spaces; from a line end, the start of the next line.
+ *
+ * Parameters:
+ *     Mandatory:
+ *         - text (string): The editor text.
+ *         - offset (number): Where the caret is.
+ * Returns:
+ *     number: Text offset.
+ * Example:
+ *     "|total = price" -> "total| = price"
+ */
+function findWordEndRight(text, offset) {
+  let index = offset;
+  while (index < text.length && getCharKind(text[index]) === "space") {
+    index += 1;
+  }
+  if (index === text.length) {
+    return index;
+  }
+  const kind = getCharKind(text[index]);
+  if (kind === "line") {
+    if (index === offset) {
+      return index + 1;
+    }
+    return index;
+  }
+  while (index < text.length && getCharKind(text[index]) === kind) {
+    index += 1;
+  }
+  return index;
 }
 
 /**
@@ -1829,7 +3607,7 @@ function handlePythonKeydown(textarea, event) {
       || (prevChar === "{" && nextChar === "}")
     ) {
       const inner = "\n" + indent + indentUnit + "\n" + indent;
-      insertTextPreservingUndo(textarea, inner);
+      replaceSelection(textarea, inner);
       const cursorTarget = start + 1 + indent.length + tabSize;
       textarea.setSelectionRange(cursorTarget, cursorTarget);
       return "enter";
@@ -1838,7 +3616,7 @@ function handlePythonKeydown(textarea, event) {
     if (/:\s*(#.*)?$/.test(beforeCursor)) {
       indent += indentUnit;
     }
-    insertTextPreservingUndo(textarea, "\n" + indent);
+    replaceSelection(textarea, "\n" + indent);
     return "enter";
   }
 
@@ -1851,7 +3629,7 @@ function handlePythonKeydown(textarea, event) {
     if (AUTO_PAIRS[prevChar] !== undefined && AUTO_PAIRS[prevChar] === nextChar) {
       event.preventDefault();
       textarea.setSelectionRange(start - 1, start + 1);
-      insertTextPreservingUndo(textarea, "");
+      replaceSelection(textarea, "");
       return;
     }
 
@@ -1865,7 +3643,7 @@ function handlePythonKeydown(textarea, event) {
         dropCount = tabSize;
       }
       textarea.setSelectionRange(start - dropCount, start);
-      insertTextPreservingUndo(textarea, "");
+      replaceSelection(textarea, "");
       return;
     }
   }
@@ -1887,11 +3665,11 @@ function handlePythonKeydown(textarea, event) {
       if (start !== end) {
         event.preventDefault();
         const selected = value.slice(start, end);
-        insertTextPreservingUndo(textarea, event.key + selected + pair);
+        replaceSelection(textarea, event.key + selected + pair);
         textarea.setSelectionRange(start + 1, end + 1);
       } else if (shouldAutoClosePair(event.key, value, start)) {
         event.preventDefault();
-        insertTextPreservingUndo(textarea, event.key + pair);
+        replaceSelection(textarea, event.key + pair);
         textarea.setSelectionRange(start + 1, start + 1);
       }
     }
@@ -1967,7 +3745,7 @@ function handleTabIndent(textarea, isOutdent) {
   }
 
   const col = start - (value.lastIndexOf("\n", start - 1) + 1);
-  insertTextPreservingUndo(textarea, " ".repeat(tabSize - (col % tabSize)));
+  replaceSelection(textarea, " ".repeat(tabSize - (col % tabSize)));
 }
 
 /**
@@ -2188,15 +3966,16 @@ function toggleLineComments(textarea) {
 }
 
 /**
- * Insert replacement text while keeping native browser undo stack intact when supported.
- * An empty text deletes the selection.
+ * Replace the selection with text, the way typing would: execCommand fires the same input
+ * events and scrolls the caret into view. Text with a line break, or a browser that refuses
+ * execCommand, goes through setRangeText instead. An empty text deletes the selection.
  *
  * Parameters:
  *     Mandatory:
  *         - textarea (HTMLTextAreaElement): Editor textarea element.
  *         - text (string): Replacement text string.
  */
-function insertTextPreservingUndo(textarea, text) {
+function replaceSelection(textarea, text) {
   textarea.focus();
   let command = "insertText";
   // Chrome's insertText with "" leaves the caret before the final newline when it empties the
@@ -2274,6 +4053,6 @@ function replaceSelectedLines(textarea, transformLine) {
   }
   const replacement = updated.join("\n");
   textarea.setSelectionRange(lineStart, lineEnd);
-  insertTextPreservingUndo(textarea, replacement);
+  replaceSelection(textarea, replacement);
   textarea.setSelectionRange(lineStart, lineStart + replacement.length);
 }

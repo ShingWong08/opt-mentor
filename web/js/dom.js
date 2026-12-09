@@ -4,7 +4,11 @@ const TOAST_MS = 3000;
 // PageUp / PageDown in a quick pick jump this many rows, about one visible screen of the list.
 const QUICK_PICK_PAGE_ROWS = 8;
 // Read live, so turning on reduced motion in the OS applies without a reload.
-const REDUCED_MOTION = window.matchMedia("(prefers-reduced-motion: reduce)");
+export const REDUCED_MOTION = window.matchMedia("(prefers-reduced-motion: reduce)");
+// --ease-out in app.css, for motion run from script: a fast start that settles without overshoot.
+export const EASE_OUT = "cubic-bezier(0.22, 1, 0.36, 1)";
+// A selection pill's slide to the option just chosen; long enough to follow, short enough not to wait for.
+const GLIDE_MS = 280;
 
 const ICON_PATHS = {
   play: '<path d="M4.2 2.4L13.4 8l-9.2 5.6z"/>',
@@ -209,6 +213,34 @@ export function withViewTransition(change) {
   }
 
   document.startViewTransition(change);
+}
+
+/**
+ * Slide a segmented control's selection pill from the option that had it to the one that has it
+ * now, so the eye follows the choice. The pill is each option's ::before in app.css, shown on the
+ * selected option only; this plays it from the old option's place and width to its own.
+ * Layout offsets, not bounding boxes, so an option still shrinking from its press does not skew it.
+ *
+ * Parameters:
+ *     Mandatory:
+ *         - fromEl (Element | null): The option selected before, or null when there was none.
+ *         - toEl (Element): The option selected now, a sibling of fromEl.
+ */
+export function glideSelection(fromEl, toEl) {
+  if (!fromEl || fromEl === toEl || REDUCED_MOTION.matches) {
+    return;
+  }
+  // A control in a hidden panel has no size, and nothing to see.
+  if (fromEl.offsetWidth === 0 || toEl.offsetWidth === 0) {
+    return;
+  }
+
+  const shiftX = fromEl.offsetLeft - toEl.offsetLeft;
+  const widthRatio = fromEl.offsetWidth / toEl.offsetWidth;
+  toEl.animate(
+    [{ transform: `translateX(${shiftX}px) scaleX(${widthRatio})` }, { transform: "none" }],
+    { duration: GLIDE_MS, easing: EASE_OUT, pseudoElement: "::before" },
+  );
 }
 
 /**

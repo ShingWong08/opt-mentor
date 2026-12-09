@@ -3,7 +3,7 @@
 
 import {
   h, clear, icon, modal, toast, copyToClipboard, downloadText, quickPick, fmtRelativeTime,
-  removeWithExit, withViewTransition,
+  removeWithExit, withViewTransition, glideSelection, REDUCED_MOTION, EASE_OUT,
 } from "../dom.js";
 import { highlightPythonLines } from "../lexer.js";
 import { createPythonEditor } from "../editor.js";
@@ -52,6 +52,12 @@ const ARROW_LAYOUTS = new Map([
 // Phones show one pane at a time, with the view tabs and step controls under the thumb.
 // The width matches the phone rules in app.css.
 const PHONE_LAYOUT = matchMedia("(max-width: 767px)");
+// A file tab widens open about as fast as a browser tab; closing takes two thirds of that,
+// as every exit in app.css does, so the row is never waited on.
+const TAB_OPEN_MS = 220;
+const TAB_CLOSE_MS = 150;
+// A file tab narrowed to nothing: where an opening tab starts and a closing tab ends.
+const FOLDED_TAB = { width: "0px", minWidth: "0px", paddingLeft: "0px", paddingRight: "0px" };
 
 /**
  * Create a new blank Python file tab object.
@@ -317,7 +323,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
       role: "tab",
       "aria-selected": String(eachDef.id === state.rightTab),
       onclick: () => selectRightTab(eachDef.id),
-    }, icon(eachDef.iconName, 17), eachDef.label, eachDef.badge || null);
+    }, icon(eachDef.iconName, 17), h("span", {}, eachDef.label), eachDef.badge || null);
     desktopTabButtons[eachDef.id] = tabBtn;
     segTabs.append(tabBtn);
   }
@@ -592,10 +598,12 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
 
   /**
    * Bring the file tabs in line with state.tabs: drop closed tabs, add new ones, update the rest in
-   * place and keep their order. Scroll newly activated tabs into view.
+   * place and keep their order. Scroll newly activated tabs into view. After the first render,
+   * tabs open and close with motion, as in a browser.
    */
   function renderTabStrip() {
     const activeTabId = currentTab().id;
+    const isFirstRender = tabViews.size === 0;
 
     const openTabIds = new Set();
     for (const eachTab of state.tabs) {
@@ -603,19 +611,25 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
     }
     for (const [eachTabId, eachView] of tabViews) {
       if (!openTabIds.has(eachTabId)) {
-        eachView.el.remove();
+        collapseTab(eachView.el);
         tabViews.delete(eachTabId);
       }
     }
 
+    const openedTabEls = [];
     let expectedEl = tabStrip.firstElementChild;
     for (const eachTab of state.tabs) {
       let view = tabViews.get(eachTab.id);
       if (!view) {
         view = createTabView(eachTab.id);
         tabViews.set(eachTab.id, view);
+        openedTabEls.push(view.el);
       }
       updateTabView(view, eachTab, eachTab.id === activeTabId);
+      // A closing tab keeps its place while it narrows away; the open tabs line up around it.
+      while (expectedEl && expectedEl.classList.contains("is-leaving")) {
+        expectedEl = expectedEl.nextElementSibling;
+      }
       if (view.el === expectedEl) {
         expectedEl = expectedEl.nextElementSibling;
       } else {
@@ -627,6 +641,49 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
       shownTabId = activeTabId;
       tabViews.get(activeTabId).el.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
+
+    if (isFirstRender) {
+      return;
+    }
+    for (const eachTabEl of openedTabEls) {
+      growTab(eachTabEl);
+    }
+  }
+
+  /**
+   * Open a new file tab the way a browser does: it widens from nothing while the tabs after it and
+   * the + button slide over, and its label fades in once there is room for it (app.css). Skipped
+   * when the row already overflows, where the tab would widen out of view.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - tabEl (HTMLElement): A tab just added to the row, at its full width.
+   */
+  function growTab(tabEl) {
+    if (REDUCED_MOTION.matches || tabStrip.scrollWidth > tabStrip.clientWidth) {
+      return;
+    }
+
+    const fullWidth = `${tabEl.offsetWidth}px`;
+    tabEl.animate([FOLDED_TAB, { width: fullWidth }], { duration: TAB_OPEN_MS, easing: EASE_OUT });
+  }
+
+  /**
+   * Close a file tab the way a browser does: it narrows to nothing while the tabs after it slide
+   * over, then leaves the row. Its label fades out first (app.css), so nothing spills as it narrows.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - tabEl (HTMLElement): The tab of a file that was just closed.
+   */
+  function collapseTab(tabEl) {
+    // Only the open file is raised into the editor; a closing tab narrows away flat.
+    tabEl.classList.remove("is-active");
+    if (!REDUCED_MOTION.matches) {
+      const fullWidth = `${tabEl.offsetWidth}px`;
+      tabEl.animate([{ width: fullWidth }, FOLDED_TAB], { duration: TAB_CLOSE_MS, easing: EASE_OUT, fill: "forwards" });
+    }
+    removeWithExit(tabEl);
   }
 
   /**
@@ -994,10 +1051,12 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
    *         - tabId (string): Right-pane view identifier ("memory", "output", or "tests").
    */
   function selectRightTab(tabId) {
+    const previousTabBtn = desktopTabButtons[state.rightTab];
     state.rightTab = tabId;
     for (const [key, btn] of Object.entries(desktopTabButtons)) {
       btn.setAttribute("aria-selected", String(key === tabId));
     }
+    glideSelection(previousTabBtn, desktopTabButtons[tabId]);
     memoryPanel.hidden = tabId !== "memory";
     outputPanel.hidden = tabId !== "output";
     testsPanel.hidden = tabId !== "tests";
@@ -2642,8 +2701,14 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
         if (isMobileView) {
           selectMobileTab("code");
         }
-        editor.openFindBar();
+        editor.openFindBar("find");
       }, "Ctrl+F"),
+      menuAction("edit", "Replace in file…", () => {
+        if (isMobileView) {
+          selectMobileTab("code");
+        }
+        editor.openFindBar("replace");
+      }, "Ctrl+H"),
       menuAction("search", "Find in open tabs…", () => openFindInTabs(), keymapKeys("Ctrl+Alt+F")),
       menuAction("terminal", "Run without preview", () => executeFastRun()),
       h("div", { class: "popover-divider", role: "separator" }),
@@ -2930,13 +2995,14 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
         goToStep(tab.curStep + 1);
         return;
       }
-      if (!activePrefs.customKeymap && event.key === "ArrowLeft") {
+      // Shift+Alt+arrows select a column in the editor, so only Alt alone steps.
+      if (!activePrefs.customKeymap && !event.shiftKey && event.key === "ArrowLeft") {
         event.preventDefault();
         pausePlayback();
         goToStep(tab.curStep - 1);
         return;
       }
-      if (!activePrefs.customKeymap && event.key === "ArrowRight") {
+      if (!activePrefs.customKeymap && !event.shiftKey && event.key === "ArrowRight") {
         event.preventDefault();
         pausePlayback();
         goToStep(tab.curStep + 1);

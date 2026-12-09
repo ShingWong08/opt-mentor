@@ -186,6 +186,10 @@ function renderStepContents(columnsEl, step, prevStep, options) {
       heap: step.heap || {},
       compactMode: showInline,
     });
+    // A call made by this step: app.css grows its frame in while the trace is being stepped.
+    if (prevStep && !prevFramesById.has(eachFrame.frame_id)) {
+      frameCard.classList.add("is-new");
+    }
     framesCol.append(frameCard);
   }
 
@@ -201,6 +205,11 @@ function renderStepContents(columnsEl, step, prevStep, options) {
     return;
   }
 
+  let prevHeap = null;
+  if (prevStep && prevStep.heap) {
+    prevHeap = prevStep.heap;
+  }
+
   for (let colIndex = 0; colIndex < levels.length; colIndex += 1) {
     const idsInCol = levels[colIndex];
     let heading = "Objects";
@@ -210,9 +219,15 @@ function renderStepContents(columnsEl, step, prevStep, options) {
     const colEl = h("div", { class: "viz-col" }, h("div", { class: "viz-col-head" }, heading));
     for (const eachId of idsInCol) {
       const record = heap[eachId];
-      if (record) {
-        colEl.append(renderHeapCard(String(eachId), record));
+      if (!record) {
+        continue;
       }
+      const heapCard = renderHeapCard(String(eachId), record);
+      // An object this step created, such as a new list: it grows in like a new frame.
+      if (prevHeap && !Object.hasOwn(prevHeap, eachId)) {
+        heapCard.classList.add("is-new");
+      }
+      colEl.append(heapCard);
     }
     columnsEl.append(colEl);
   }
@@ -804,8 +819,11 @@ function drawPointerArrows(canvas, svg, columnsEl, hotHeapId) {
     return;
   }
 
-  const width = Math.max(canvas.clientWidth, columnsEl.scrollWidth + 32);
-  const height = Math.max(canvas.clientHeight, columnsEl.scrollHeight + 32);
+  // Sized from the diagram, never from the canvas: a layer as big as the canvas adds scrollbars,
+  // they shrink the canvas, the layer shrinks, they go, and the Frames pane flickers for ever.
+  // The diagram ends inside the canvas padding, so this layer can never make a scrollbar.
+  const width = columnsEl.offsetLeft + columnsEl.offsetWidth;
+  const height = columnsEl.offsetTop + columnsEl.offsetHeight;
   svg.setAttribute("width", String(width));
   svg.setAttribute("height", String(height));
   svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
