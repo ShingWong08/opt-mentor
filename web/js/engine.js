@@ -143,7 +143,7 @@ export function stopWorker() {
  *
  * Parameters:
  *     Mandatory:
- *         - payload (object): { code, rawInputs, heapPrimitives, maxSteps }.
+ *         - payload (object): { code, rawInputs, maxSteps }.
  * Returns:
  *     Promise<object>: { code, trace }.
  */

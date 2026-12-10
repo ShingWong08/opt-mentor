@@ -11,7 +11,7 @@
 
 需要 **Python 3.10 或以上版本**，無需安裝任何第三方套件。
 
-在 Windows 直接雙擊 `start.cmd`，或在終端機執行：
+在 Windows 執行 `.\start.ps1` 再選 `serve`（或在檔案總管對 `start.ps1` 按右鍵 →「用 PowerShell 執行」），或在終端機執行：
 
 ```bash
 python server.py --open
@@ -35,10 +35,11 @@ python server.py --open
 
 ## 主要功能
 
-- **即時記憶體預覽**：停止打字片刻，畫面就會逐步顯示呼叫框架、變數、Heap 物件參照箭頭與輸出結果；可拖動時間軸單步檢視，或點擊行號加上斷點。
+- **即時預覽**：停止打字片刻，就可以逐步檢視程式；可拖動時間軸單步檢視，或點擊行號加上斷點。**Output** 顯示到這一步為止印出的內容，亦有同樣的步驟控制列。
+- **Steps 檢視**：即將執行的那一行會好像老師在黑板上計數一樣，一行一行計出結果（`if arr[j] > arr[j + 1]:` → `if 64 > 25:` → `if True:`）。下面列出每個函數呼叫的變數：list 是一排有編號的格，dict 和物件是表格。卡片每計出一個值，它來自的變數或項目就會亮起；上一行改過的值會註明原本是甚麼。`for` 那一行會標出今次取到的項目；出錯時會框住出錯的部分，並說明原因和可以怎樣改。
 - **互動輸入與測試**：支援 `input()` 提示輸入，並可同時執行自訂測試案例。
 - **範例與程式庫**：內置基礎語法、遞迴、資料結構、OOP 與測試範例，亦可儲存、搜尋、匯入及匯出 `.py` 檔案。
-- **編輯器與版面**：支援多分頁、自動補全（`Ctrl+Space`；按 `Tab` 選用建議，`Enter` 一定是換行）、程式碼格式化（`Ctrl+Shift+F`）、搜尋取代，並可按 `Alt+方向鍵` 將預覽擺在右、左、下、上方，電腦、平板及手機皆可使用。
+- **編輯器與版面**：支援多分頁、打字時自動補全（`Ctrl+Space` 隨時叫出；按 `Tab` 在每個游標插入選中的建議並取代整個名稱，`Esc` 關閉，`Enter` 一定是換行）、快速文件（`Ctrl+Q`，與 PyCharm 相同，顯示游標所在名稱的簽名及 docstring）、跳到定義（`Ctrl+B` 或 `Ctrl`+點擊）、程式碼格式化（`Ctrl+Shift+F`）、搜尋取代，並可按 `Alt+方向鍵` 將預覽擺在右、左、下、上方，電腦、平板及手機皆可使用。
 - **主題與字型**：提供深淺色模式、16 款內置配色、自訂 JSON 主題及自訂字型，可在 **Customize**（`Ctrl+Shift+Alt+S`）調整。
 
 ## 常用快捷鍵
@@ -51,6 +52,8 @@ python server.py --open
 | `Alt+方向鍵` | 移動預覽位置（右、左、下、上） |
 | `Ctrl+S` | 儲存至程式庫 |
 | `Ctrl+Shift+F` | 格式化程式碼 |
+| `Ctrl+Q` | 查看游標所在名稱的說明文件（再按一次或按 `Esc` 關閉） |
+| `Ctrl+B` 或 `Ctrl`+點擊 | 跳到定義 |
 | `` Ctrl+` `` / `Ctrl+Shift+Alt+S` | 切換配色主題 / 開啟 Customize 設定 |
 
 完整快捷鍵列表可在網頁內的 **Customize › Keyboard** 查看。
@@ -71,7 +74,8 @@ python server.py --open
 ```text
 opt-mentor/
 ├── server.py        # 本機 HTTP 伺服器與 API（只用標準函式庫）
-├── start.cmd        # Windows 一鍵啟動腳本
+├── start.ps1        # Windows 選單：serve、test、doctor
+├── cleanup.ps1      # 刪除 __pycache__ 等暫存檔
 ├── index.html       # GitHub Pages 跳轉頁（導向 ./web/）
 ├── optmentor/
 │   ├── runner.py    # 在獨立子程序執行 Python 程式碼

@@ -132,25 +132,6 @@ export function highlightPython(code, { padNewline = false, allowUnclosedStrings
 }
 
 /**
- * Split highlighted Python code into an array of per-line HTML strings.
- * Useful for per-line rendering in the visualizer context strip or code previews.
- *
- * Parameters:
- *     Mandatory:
- *         - code (string): Python source text.
- * Returns:
- *     string[]: Array of HTML strings, one per line.
- */
-export function highlightPythonLines(code) {
-  const lines = String(code || "").split("\n");
-  const rendered = [];
-  for (const eachLine of lines) {
-    rendered.push(highlightPython(eachLine, { padNewline: false, allowUnclosedStrings: false }));
-  }
-  return rendered;
-}
-
-/**
  * Find the matching bracket offset for the character at or immediately before cursorOffset.
  * Ignores brackets inside strings and comments.
  *

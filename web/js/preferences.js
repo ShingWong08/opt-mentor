@@ -152,10 +152,6 @@ const DEFAULT_PREFS = {
   liveMode: true,
   liveDebounceMs: 380,
   defaultStep: "end",
-  showArrows: true,
-  showInlineStdout: true,
-  compactMode: true,
-  heapPrimitives: true,
   customKeymap: true,
 };
 
@@ -281,7 +277,7 @@ function normalizePreferences(raw) {
   merged.customCodeFontName = sanitizeFontName(merged.customCodeFontName);
   merged.customUiFontName = sanitizeFontName(merged.customUiFontName);
 
-  for (const eachKey of ["ligatures", "showLineNumbers", "liveMode", "showArrows", "showInlineStdout", "compactMode", "heapPrimitives", "customKeymap"]) {
+  for (const eachKey of ["ligatures", "showLineNumbers", "liveMode", "customKeymap"]) {
     merged[eachKey] = Boolean(merged[eachKey]);
   }
 
@@ -747,12 +743,8 @@ function loadStoredPreferences() {
     }
 
     const legacyStudio = JSON.parse(localStorage.getItem(LEGACY_STUDIO_PREFS_KEY) || "null");
-    if (legacyStudio && typeof legacyStudio === "object") {
-      for (const eachKey of ["liveMode", "compactMode", "heapPrimitives"]) {
-        if (eachKey in legacyStudio) {
-          migrated[eachKey] = legacyStudio[eachKey];
-        }
-      }
+    if (legacyStudio && typeof legacyStudio === "object" && "liveMode" in legacyStudio) {
+      migrated.liveMode = legacyStudio.liveMode;
     }
 
     return normalizePreferences(migrated);
@@ -1211,14 +1203,10 @@ export function openCustomizerDrawer(options = {}) {
 
   const liveSection = h("section", { class: "customizer-section" },
     h("h3", {}, "Live preview"),
-    buildSwitch("Live preview", "liveMode", syncers, "Re-runs your code and redraws memory as you type"),
+    buildSwitch("Live preview", "liveMode", syncers, "Re-runs your code and redraws the steps as you type"),
     buildField("Update delay", buildSegmented("liveDebounceMs", LIVE_DELAYS, "Update delay", syncers)),
     buildField("Preview position", buildSegmented("layoutSplit", PREVIEW_LAYOUTS, "Preview position", syncers)),
-    buildField("Open at", buildSegmented("defaultStep", LANDING_STEPS, "Step shown after each run", syncers)),
-    buildSwitch("Pointer arrows", "showArrows", syncers),
-    buildSwitch("Print output above frames", "showInlineStdout", syncers),
-    buildSwitch("Show values inline", "compactMode", syncers, "Lists and dicts appear inside frames instead of as objects"),
-    buildSwitch("Numbers and strings as objects", "heapPrimitives", syncers));
+    buildField("Open at", buildSegmented("defaultStep", LANDING_STEPS, "Step shown after each run", syncers)));
 
   const keyboardSection = h("section", { class: "customizer-section" },
     h("h3", {}, "Keyboard"),

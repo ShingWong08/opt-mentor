@@ -11,7 +11,7 @@
 
 Requires **Python 3.10+**. No third-party packages needed.
 
-Double-click `start.cmd` on Windows, or run:
+On Windows, run `.\start.ps1` and pick `serve` (or right-click `start.ps1` > Run with PowerShell), or run:
 
 ```bash
 python server.py --open
@@ -35,10 +35,11 @@ When running locally, you can also toggle between Local Python and Browser Pyodi
 
 ## What You Can Do
 
-- **Live memory preview**: Pause typing and inspect call frames, variables, heap objects with reference arrows, and `stdout` step by step. Scrub the timeline or click line numbers to set breakpoints.
+- **Live preview**: Pause typing and step through your program. Scrub the timeline or click line numbers to set breakpoints. **Output** shows what was printed up to the step shown, with the same step controls.
+- **Steps view**: The line about to run is worked out row by row, the way a teacher does it on the board (`if arr[j] > arr[j + 1]:` → `if 64 > 25:` → `if True:`). Below it are the variables of each function call, with lists as numbered boxes and dicts and objects as tables. As each value appears on the card, the variable or item it came from lights up, and a value the line before changed says what it was. A `for` line marks the item it picked, and an error boxes the part that failed, with why and what to try.
 - **Interactive input & tests**: Handle `input()` prompts and run custom test cases alongside your script.
 - **Examples & Library**: Open built-in examples (basics, recursion, data structures, OOP, testing) or save, search, import, and export `.py` files.
-- **Editor & layout**: Multi-tab editing, autocomplete (`Ctrl+Space`; `Tab` inserts a suggestion, `Enter` always starts a new line), code formatting (`Ctrl+Shift+F`), undo and redo (`Ctrl+Z` / `Ctrl+Y`), VS Code-style multiple cursors (`Alt`+click adds or removes a caret; `Alt`+drag, `Shift+Alt`+drag or the middle button selects a column, stopping at each line's end; `Ctrl+Alt+Up` / `Down` adds a caret above or below; `Shift+Alt+I` puts one at the end of each selected line; typing, arrows, `Home` / `End`, copy and paste then work at every caret, and `Esc` goes back to one), find (`Ctrl+F`) and replace (`Ctrl+H`) with highlighted matches and multi-line search (`Shift+Enter` adds a line break), and a preview pane you can dock on any side (`Alt+Arrow`) on desktop, tablet, or phone.
+- **Editor & layout**: Multi-tab editing, autocomplete as you type (`Ctrl+Space` asks at any time; `Tab` inserts the highlighted suggestion at every caret, replacing the whole name; `Esc` closes the list; `Enter` always starts a new line), Quick Documentation of the name at the caret (`Ctrl+Q`, PyCharm-style), go to definition (`Ctrl+B` or `Ctrl`+click), code formatting (`Ctrl+Shift+F`), undo and redo (`Ctrl+Z` / `Ctrl+Y`), VS Code-style multiple cursors (`Alt`+click adds or removes a caret; `Alt`+drag, `Shift+Alt`+drag or the middle button selects a column, stopping at each line's end; `Ctrl+Alt+Up` / `Down` adds a caret above or below; `Shift+Alt+I` puts one at the end of each selected line; typing, arrows, `Home` / `End`, copy and paste then work at every caret, and `Esc` goes back to one), find (`Ctrl+F`) and replace (`Ctrl+H`) with highlighted matches and multi-line search (`Shift+Enter` adds a line break), and a preview pane you can dock on any side (`Alt+Arrow`) on desktop, tablet, or phone.
 - **Themes & fonts**: Light/dark mode, 16 built-in themes, custom JSON themes, and custom fonts under **Customize** (`Ctrl+Shift+Alt+S`).
 
 ## Common Shortcuts
@@ -51,6 +52,8 @@ When running locally, you can also toggle between Local Python and Browser Pyodi
 | `Alt+Arrow` | Move preview pane (right, left, below, above) |
 | `Ctrl+S` | Save script to Library |
 | `Ctrl+Shift+F` | Format code |
+| `Ctrl+Q` | Quick Documentation of the name at the caret (press again or `Esc` to close) |
+| `Ctrl+B` or `Ctrl`+click | Go to definition |
 | `` Ctrl+` `` / `Ctrl+Shift+Alt+S` | Switch theme / open Customize |
 
 See the full list inside the app under **Customize › Keyboard**.
@@ -71,7 +74,8 @@ With `server.py` running, the log is also written to `data/eventlog/<date>-<time
 ```text
 opt-mentor/
 ├── server.py        # Local HTTP server and API (stdlib only)
-├── start.cmd        # Windows launcher
+├── start.ps1        # Windows menu: serve, test, doctor
+├── cleanup.ps1      # Deletes __pycache__ and other leftovers
 ├── index.html       # Redirects to ./web/ for GitHub Pages
 ├── optmentor/
 │   ├── runner.py    # Runs Python code in isolated subprocesses

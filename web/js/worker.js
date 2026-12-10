@@ -3,12 +3,85 @@
 
 const PYODIDE_INDEX = "https://cdn.jsdelivr.net/pyodide/v0.27.5/full/";
 const PYODIDE_MODULE_URL = `${PYODIDE_INDEX}pyodide.mjs`;
+// The files of web/py/analysis: a static host cannot list a folder, so they are named here.
+const ANALYSIS_FILES = [
+  "__init__.py",
+  "annotationTypes.py",
+  "bracketStack.py",
+  "caretText.py",
+  "classAttributes.py",
+  "codeContext.py",
+  "complete.py",
+  "definitions.py",
+  "describe.py",
+  "elementTypes.py",
+  "fileDocs.py",
+  "importCompletion.py",
+  "inspectSymbol.py",
+  "keywordDocs.py",
+  "members.py",
+  "parse.py",
+  "ranking.py",
+  "resolve.py",
+  "scopes.py",
+  "signatures.py",
+  "stdlibAccess.py",
+  "symbolModel.py",
+  "symbols.py",
+  "typeInference.py",
+  "typeLookup.py",
+  "variables.py",
+  "visibleNames.py",
+];
+// Where the package goes in Pyodide's file system, under a name no Pyodide package uses.
+const ANALYSIS_DIR = "/home/pyodide/opt_analysis";
+// The files of web/py/insight (values over the current line, error explanations).
+const INSIGHT_FILES = [
+  "__init__.py",
+  "callVisitors.py",
+  "dataVisitors.py",
+  "errorSpan.py",
+  "errorTools.py",
+  "evaluator.py",
+  "explain.py",
+  "explainLookup.py",
+  "explainSyntax.py",
+  "explainValues.py",
+  "lineParts.py",
+  "operators.py",
+  "outcomes.py",
+  "pureCalls.py",
+  "safeValues.py",
+  "sizeGuards.py",
+  "sourceMap.py",
+];
+// The tracer imports the package by this name.
+const INSIGHT_DIR = "/home/pyodide/insight";
 
 let pyodideInstance = null;
 let initPromise = null;
 
 /**
- * Load Pyodide and mount opt_tracer.py and opt_analyzer.py into its virtual filesystem.
+ * Fetch one of the app's Python files as text.
+ *
+ * Parameters:
+ *     Mandatory:
+ *         - relativePath (string): Path from web/js, e.g. "../py/tracer.py".
+ * Returns:
+ *     Promise<string>: The file's text.
+ * Raises:
+ *     Error: The file could not be fetched.
+ */
+async function fetchPythonFile(relativePath) {
+  const response = await fetch(new URL(relativePath, import.meta.url));
+  if (!response.ok) {
+    throw new Error(`Could not fetch ${relativePath} (HTTP ${response.status}).`);
+  }
+  return response.text();
+}
+
+/**
+ * Load Pyodide and mount opt_tracer.py and the opt_analysis package into its virtual filesystem.
  *
  * Returns:
  *     Promise<object>: Initialized Pyodide runtime instance.
@@ -27,25 +100,30 @@ async function ensurePyodide() {
     const runtime = await pyodideModule.loadPyodide({ indexURL: PYODIDE_INDEX });
 
     self.postMessage({ type: "status", state: "loading", text: "Loading Python tracer..." });
-    const tracerUrl = new URL("../py/tracer.py", import.meta.url);
-    const analyzerUrl = new URL("../py/analyzer.py", import.meta.url);
-
-    const [tracerResp, analyzerResp] = await Promise.all([
-      fetch(tracerUrl),
-      fetch(analyzerUrl),
-    ]);
-    if (!tracerResp.ok || !analyzerResp.ok) {
-      throw new Error("Could not fetch Python tracer modules.");
+    const analysisFetches = [];
+    for (const eachFile of ANALYSIS_FILES) {
+      analysisFetches.push(fetchPythonFile(`../py/analysis/${eachFile}`));
     }
-
-    const [tracerCode, analyzerCode] = await Promise.all([
-      tracerResp.text(),
-      analyzerResp.text(),
+    const insightFetches = [];
+    for (const eachFile of INSIGHT_FILES) {
+      insightFetches.push(fetchPythonFile(`../py/insight/${eachFile}`));
+    }
+    const [tracerCode, analysisCodes, insightCodes] = await Promise.all([
+      fetchPythonFile("../py/tracer.py"),
+      Promise.all(analysisFetches),
+      Promise.all(insightFetches),
     ]);
 
     runtime.FS.writeFile("/home/pyodide/opt_tracer.py", tracerCode);
-    runtime.FS.writeFile("/home/pyodide/opt_analyzer.py", analyzerCode);
-    await runtime.runPythonAsync("import sys\nif '/home/pyodide' not in sys.path:\n    sys.path.insert(0, '/home/pyodide')\nimport opt_tracer, opt_analyzer");
+    runtime.FS.mkdirTree(ANALYSIS_DIR);
+    for (const [index, eachFile] of ANALYSIS_FILES.entries()) {
+      runtime.FS.writeFile(`${ANALYSIS_DIR}/${eachFile}`, analysisCodes[index]);
+    }
+    runtime.FS.mkdirTree(INSIGHT_DIR);
+    for (const [index, eachFile] of INSIGHT_FILES.entries()) {
+      runtime.FS.writeFile(`${INSIGHT_DIR}/${eachFile}`, insightCodes[index]);
+    }
+    await runtime.runPythonAsync("import sys\nif '/home/pyodide' not in sys.path:\n    sys.path.insert(0, '/home/pyodide')\nimport opt_tracer, opt_analysis");
 
     pyodideInstance = runtime;
     self.postMessage({ type: "status", state: "ready", text: "Pyodide ready" });
@@ -91,7 +169,6 @@ _req = json.loads(_opt_payload_json)
 json.dumps(opt_tracer.traceScript(
     str(_req.get("code", "")),
     rawInputList = _req.get("rawInputs") or [],
-    heapPrimitives = bool(_req.get("heapPrimitives", False)),
     maxSteps = int(_req.get("maxSteps", 1000)),
 ))
 `;
@@ -118,9 +195,9 @@ json.dumps({"results": opt_tracer.runTestCases(
 `;
     } else if (action === "complete") {
       pythonExpr = `
-import json, opt_analyzer
+import json, opt_analysis
 _req = json.loads(_opt_payload_json)
-json.dumps({"suggestions": opt_analyzer.completeCode(
+json.dumps({"suggestions": opt_analysis.completeCode(
     str(_req.get("code", "")),
     int(_req.get("line", 1)),
     int(_req.get("column", 0)),
@@ -128,9 +205,9 @@ json.dumps({"suggestions": opt_analyzer.completeCode(
 `;
     } else if (action === "inspect") {
       pythonExpr = `
-import json, opt_analyzer
+import json, opt_analysis
 _req = json.loads(_opt_payload_json)
-json.dumps({"symbol": opt_analyzer.inspectSymbol(
+json.dumps({"symbol": opt_analysis.inspectSymbol(
     str(_req.get("code", "")),
     int(_req.get("line", 1)),
     int(_req.get("column", 0)),

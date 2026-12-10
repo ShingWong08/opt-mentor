@@ -1,15 +1,17 @@
-// Python Live Preview studio: multi-tab editor on one side, the live memory preview on the other.
+// Python Live Preview studio: multi-tab editor on one side, the live preview on the other.
 // Typing re-traces the program after a short pause; Run without preview lives in the More menu.
 
 import {
   h, clear, icon, modal, toast, copyToClipboard, downloadText, quickPick, fmtRelativeTime,
   removeWithExit, withViewTransition, glideSelection, REDUCED_MOTION, EASE_OUT,
 } from "../dom.js";
-import { highlightPythonLines } from "../lexer.js";
-import { createPythonEditor } from "../editor.js";
-import { createMemoryVisualizer } from "../visualizer.js";
+import { createPythonEditor } from "../editor/createEditor.js";
 import { findExampleById } from "../examples.js";
-import { openShortcutsModal, openCustomizer } from "../app.js";
+import { openCustomizer } from "../app.js";
+import { openShortcutsModal } from "../shortcuts/shortcutSheet.js";
+import { createLineCard } from "../ui/lineCard.js";
+import { createMemoryView } from "../ui/memoryView.js";
+import { createPaneSplitter } from "../ui/paneSplitter.js";
 import {
   getPreferences,
   updatePreferences,
@@ -145,7 +147,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
     activeTabId: workspace.activeTabId,
     isPlaying: false,
     playSpeed: 1,
-    rightTab: "memory",
+    rightTab: "steps",
     mobileTab: "code",
     isBusy: false,
   };
@@ -155,8 +157,8 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
   let busyStatusTimer = null;
   let morePopover = null;
   let mobileTabsPopover = null;
-  // The trace and step last drawn in the memory view: changed values flash only when the user
-  // steps within one run, not when live mode re-runs the code on every edit.
+  // The trace and step last drawn: the line card plays its working only when the user steps
+  // within one run, not when live mode re-runs the code on every edit.
   let lastDrawnTrace = null;
   let lastDrawnStep = -1;
   let mobileOutputCollapsed = false;
@@ -200,7 +202,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
     type: "button",
     class: "btn btn-sm live-hero-btn studio-desktop-only",
     "aria-pressed": String(prefs.liveMode),
-    title: "Live preview: update the memory view while you type",
+    title: "Live preview: update the steps while you type",
     onclick: () => updatePreferences({ liveMode: !getPreferences().liveMode }),
   });
 
@@ -258,7 +260,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
   }
 
   // Phone header: the file name opens the file menu; Reload sits on the right beside theme and More.
-  // The Code / Memory / Output / Tests tabs live in the bottom bar (mobileDock).
+  // The Code / Steps / Output / Tests tabs live in the bottom bar (mobileDock).
   const mobileTabButtons = {};
   const mobileTestsBadge = h("span", { class: "tab-badge", hidden: true }, "0");
   const mobileFileNameEl = h("span", { class: "mobile-file-name" }, currentTab().title);
@@ -275,7 +277,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
   const mobileViewTabs = h("div", { class: "mobile-view-tabs", role: "tablist", "aria-label": "Workspace views" });
   const mobileTabDefs = [
     { id: "code", label: "Code", iconName: "code" },
-    { id: "memory", label: "Memory", iconName: "layers" },
+    { id: "steps", label: "Steps", iconName: "steps" },
     { id: "output", label: "Output", iconName: "terminal" },
     { id: "tests", label: "Tests", iconName: "flask", badge: mobileTestsBadge },
   ];
@@ -311,7 +313,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
   const desktopTestsBadge = h("span", { class: "tab-badge", hidden: true }, "0");
   const segTabs = h("div", { class: "seg-tabs", role: "tablist", "aria-label": "Inspector panels" });
   const rightTabDefs = [
-    { id: "memory", label: "Memory", iconName: "layers" },
+    { id: "steps", label: "Steps", iconName: "steps" },
     { id: "output", label: "Output", iconName: "terminal" },
     { id: "tests", label: "Tests", iconName: "flask", badge: desktopTestsBadge },
   ];
@@ -470,13 +472,32 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
 
   applyLayout(prefs.layoutSplit);
 
-  // Memory view nodes
-  const contextStrip = h("div", { class: "viz-context-strip", hidden: true });
+  // The Steps view: the line card above the Variables view, with a bar between them to resize
+  // the two or fold the variables away. As the card works its line out, the variables each
+  // value comes from light up below.
   const vizAlertHost = h("div", { class: "viz-alert-host" });
   const inputQueueHost = h("div", { class: "viz-input-host" });
-  const vizCanvasHost = h("div", { class: "viz-wrap" });
-  const visualizer = createMemoryVisualizer(vizCanvasHost);
-  setupSplitResizer(divider, paneEditor, splitEl, () => visualizer.refreshArrows());
+  const lineCardHost = h("section", { class: "viz-pane viz-pane-card", "aria-label": "Current line" });
+  const memoryPane = h("section", { class: "viz-pane viz-pane-memory", "aria-label": "Variables" });
+  const memoryView = createMemoryView(memoryPane);
+  const lineCard = createLineCard(lineCardHost, {
+    jumpToLine: (line) => {
+      if (PHONE_LAYOUT.matches) {
+        selectMobileTab("code");
+      }
+      editor.jumpToLine(line);
+    },
+    showReads: memoryView.markReads,
+    clearReads: memoryView.clearReads,
+  });
+  const paneStack = h("div", { class: "viz-pane-stack" });
+  const paneSplitter = createPaneSplitter({
+    container: paneStack,
+    topPane: lineCardHost,
+    bottomPane: memoryPane,
+  });
+  paneStack.append(lineCardHost, paneSplitter.bar, memoryPane);
+  setupSplitResizer(divider, paneEditor, splitEl);
 
   // On a phone the step bar is one row: the first/last buttons, the speed and the button words
   // drop out (the scrubber reaches both ends), so Play can grow to a full thumb target.
@@ -537,8 +558,11 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
     "aria-label": "Execution step scrubber",
     oninput: () => {
       pausePlayback();
-      goToStep(Number(scrubber.value));
+      goToStep(Number(scrubber.value), false);
     },
+    // A drag shows each step it passes as it is; where the slider is let go (or clicked, or
+    // moved with an arrow key) the line plays from its first row.
+    onchange: () => lineCard.replay(),
   });
   const scrubberTicks = h("div", { class: "scrubber-ticks", "aria-hidden": "true" });
 
@@ -548,26 +572,32 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
       h("div", { class: "step-controls" }, btnFirst, btnPrev, btnPlay, btnNext, btnLast, btnNextBp),
       h("div", { class: "step-controls" }, speedBtn, stepCounter)));
 
-  const memoryPanel = h("div", { class: "viz-wrap" },
-    contextStrip, vizAlertHost, inputQueueHost, vizCanvasHost, stepDock);
-  const outputPanel = h("div", { class: "viz-wrap", hidden: true });
+  // The error banner, the input() prompt and the queued inputs sit under the panes, by the
+  // step controls.
+  const tracePanel = h("div", { class: "viz-wrap" }, paneStack, vizAlertHost, inputQueueHost, stepDock);
+  // Output's console is drawn again for every step; the step controls under it stay put.
+  const outputBody = h("div", { class: "output-body" });
+  const outputPanel = h("div", { class: "viz-wrap", hidden: true }, outputBody);
   const testsPanel = h("div", { class: "viz-wrap", hidden: true });
 
-  rightBody.append(memoryPanel, outputPanel, testsPanel);
+  rightBody.append(tracePanel, outputPanel, testsPanel);
 
-  // Phone bottom bar: the step controls (moved here from the memory panel) above the view tabs,
+  // Phone bottom bar: the step controls (moved here from the trace panel) above the view tabs,
   // so stepping works from the Code view too. Hidden on wider screens.
   const mobileDock = h("div", { class: "mobile-dock" }, mobileViewTabs);
 
   /**
-   * Put the step controls where this screen width wants them: the phone bottom bar, or the
-   * foot of the memory panel. Runs again whenever the width crosses the phone breakpoint.
+   * Put the step controls where they are used: the phone bottom bar, or the foot of the Steps
+   * or Output panel, whichever is shown. Runs again when the width crosses the phone
+   * breakpoint and when the view changes.
    */
   function placeStepDock() {
     if (PHONE_LAYOUT.matches) {
       mobileDock.prepend(stepDock);
+    } else if (state.rightTab === "output") {
+      outputPanel.append(stepDock);
     } else {
-      memoryPanel.append(stepDock);
+      tracePanel.append(stepDock);
     }
   }
   placeStepDock();
@@ -907,7 +937,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
   }
 
   /**
-   * Switch active editor & visualizer state to tabId.
+   * Switch the editor and the preview to the open tab tabId.
    *
    * Parameters:
    *     Mandatory:
@@ -1026,11 +1056,11 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
   }
 
   /**
-   * Select a mobile workspace tab (Code | Memory | Output | Tests).
+   * Select a mobile workspace tab (Code | Steps | Output | Tests).
    *
    * Parameters:
    *     Mandatory:
-   *         - tabId (string): Panel identifier ("code", "memory", "output", or "tests").
+   *         - tabId (string): Panel identifier ("code", "steps", "output", or "tests").
    */
   function selectMobileTab(tabId) {
     state.mobileTab = tabId;
@@ -1044,11 +1074,12 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
   }
 
   /**
-   * Select a right-hand inspector panel (Memory | Output | Tests).
+   * Select a right-hand inspector panel (Steps | Output | Tests). The step controls move to
+   * the foot of Steps or Output, whichever is picked.
    *
    * Parameters:
    *     Mandatory:
-   *         - tabId (string): Right-pane view identifier ("memory", "output", or "tests").
+   *         - tabId (string): Right-pane view identifier ("steps", "output", or "tests").
    */
   function selectRightTab(tabId) {
     const previousTabBtn = desktopTabButtons[state.rightTab];
@@ -1057,11 +1088,12 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
       btn.setAttribute("aria-selected", String(key === tabId));
     }
     glideSelection(previousTabBtn, desktopTabButtons[tabId]);
-    memoryPanel.hidden = tabId !== "memory";
+    tracePanel.hidden = tabId !== "steps";
     outputPanel.hidden = tabId !== "output";
     testsPanel.hidden = tabId !== "tests";
+    placeStepDock();
 
-    if (tabId === "memory") {
+    if (tabId === "steps") {
       renderCurrentStep();
     } else if (tabId === "output") {
       renderOutputPanel();
@@ -1192,7 +1224,6 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
       const response = await traceCode({
         code: editor.value,
         rawInputs: tab.rawInputs,
-        heapPrimitives: activePrefs.heapPrimitives,
         maxSteps: 1000,
       });
 
@@ -1225,9 +1256,9 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
       showTraceStatus();
 
       if (!preserveCodeTabOnMobile && PHONE_LAYOUT.matches) {
-        selectMobileTab("memory");
+        selectMobileTab("steps");
       } else if (!preserveCodeTabOnMobile) {
-        selectRightTab("memory");
+        selectRightTab("steps");
       }
 
       renderInputQueue();
@@ -1278,19 +1309,26 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
   }
 
   /**
-   * Navigate to a specific step index and update editor, context strip, alerts, and memory graph.
+   * Navigate to a specific step index and update the editor, line card, variables and output.
+   * Stepping shows the trace's output again after a Run without preview.
    *
    * Parameters:
    *     Mandatory:
    *         - stepIndex (number): Target 0-based execution trace step index.
+   *     Optional:
+   *         - canAnimate (boolean): Let the line card play its working; the scrubber passes
+   *           false, since a drag would restart it on every step it passes.
+   *     Default:
+   *         - canAnimate: true
    */
-  function goToStep(stepIndex) {
+  function goToStep(stepIndex, canAnimate = true) {
     const tab = currentTab();
     if (tab.trace.length === 0) {
       return;
     }
+    tab.runOutput = null;
     tab.curStep = Math.min(Math.max(0, stepIndex), tab.trace.length - 1);
-    renderCurrentStep();
+    renderCurrentStep(canAnimate);
   }
 
   /**
@@ -1303,15 +1341,14 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
     }
     const activePrefs = getPreferences();
     clear(vizAlertHost);
+    lineCard.clear();
+    paneStack.classList.add("is-idle");
     stepDock.hidden = true;
-    contextStrip.hidden = true;
-    visualizer.renderStep(null, null, {
-      emptyState: {
-        tabTitle: tab.title,
-        liveMode: activePrefs.liveMode,
-        customKeymap: activePrefs.customKeymap,
-        onResumeLive: () => updatePreferences({ liveMode: true }),
-      },
+    memoryView.showEmpty({
+      tabTitle: tab.title,
+      liveMode: activePrefs.liveMode,
+      customKeymap: activePrefs.customKeymap,
+      onResumeLive: () => updatePreferences({ liveMode: true }),
     });
     renderMobileLiveOutput();
   }
@@ -1550,9 +1587,16 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
   }
 
   /**
-   * Render the active step across Memory Visualizer, Editor step arrows, and Floating Dock.
+   * Render the active step across the line card, the Variables view, the editor's step arrows,
+   * the step controls and, while it is shown, Output.
+   *
+   * Parameters:
+   *     Optional:
+   *         - canAnimate (boolean): Let the line card play its working when the user stepped.
+   *     Default:
+   *         - canAnimate: true
    */
-  function renderCurrentStep() {
+  function renderCurrentStep(canAnimate = true) {
     const tab = currentTab();
     if (tab.trace.length === 0) {
       editor.setStepLines(null, null);
@@ -1560,7 +1604,6 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
       return;
     }
 
-    const activePrefs = getPreferences();
     const step = tab.trace[tab.curStep];
     let prevStep = null;
     if (tab.curStep > 0) {
@@ -1579,16 +1622,18 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
       editor.setStepLines(step.line || null, prevLine);
     }
 
-    renderContextStrip(step, prevStep);
-    renderStepAlerts(step);
     const isStepping = tab.trace === lastDrawnTrace && tab.curStep !== lastDrawnStep;
     lastDrawnTrace = tab.trace;
     lastDrawnStep = tab.curStep;
-    visualizer.renderStep(step, prevStep, {
-      compactMode: activePrefs.compactMode,
-      showArrows: activePrefs.showArrows,
-      flashChanges: isStepping,
+    paneStack.classList.remove("is-idle");
+    // The variables are drawn first, since the card lights up the ones its line reads.
+    memoryView.render(step, prevStep);
+    // Autoplay moves on faster than a line's working plays, so it shows each line worked out.
+    const isCardShown = state.rightTab === "steps";
+    lineCard.render(step, editor.value.split("\n")[(step.line || 1) - 1], {
+      animate: isStepping && canAnimate && isCardShown && !state.isPlaying,
     });
+    renderStepAlerts(step);
 
     stepDock.hidden = false;
     scrubber.max = String(Math.max(0, tab.trace.length - 1));
@@ -1603,62 +1648,25 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
       `${tab.curStep + 1} of ${tab.trace.length}`);
     renderScrubberTicks();
 
-    if (step.stdout && state.rightTab === "output") {
+    if (state.rightTab === "output") {
       renderOutputPanel();
     }
     renderMobileLiveOutput();
   }
 
   /**
-   * Render the 3-line syntax-highlighted execution context strip for mobile viewports.
-   *
-   * Parameters:
-   *     Mandatory:
-   *         - step (object): Current execution trace step snapshot.
-   *         - prevStep (object | null): Previous step snapshot for highlighting last line.
-   */
-  function renderContextStrip(step, prevStep) {
-    const lines = editor.value.split("\n");
-    const curLine = step.line || 1;
-    let prevLine = null;
-    if (prevStep && prevStep.line) {
-      prevLine = prevStep.line;
-    }
-
-    const highlighted = highlightPythonLines(editor.value);
-    const startLine = Math.max(1, curLine - 1);
-    const endLine = Math.min(lines.length, curLine + 1);
-    clear(contextStrip);
-
-    for (let lineNum = startLine; lineNum <= endLine; lineNum += 1) {
-      let cls = "ctx-line";
-      if (lineNum === curLine) {
-        cls += " is-cur";
-      } else if (lineNum === prevLine) {
-        cls += " is-prev";
-      }
-      const lineMarkup = highlighted[lineNum - 1] || " ";
-      contextStrip.append(
-        h("div", { class: cls },
-          h("span", { class: "ctx-lnum num" }, String(lineNum)),
-          h("span", { html: lineMarkup })),
-      );
-    }
-    contextStrip.hidden = false;
-  }
-
-  /**
-   * Render error banners, interactive input() prompts, or print output above memory canvas.
+   * Render the error banner and the input() prompt under the Steps panes.
    *
    * Parameters:
    *     Mandatory:
    *         - step (object): Current execution trace step snapshot.
    */
   function renderStepAlerts(step) {
-    const tab = currentTab();
     clear(vizAlertHost);
 
-    if (step.event === "exception" || step.event === "uncaught_exception" || step.event === "instruction_limit_reached") {
+    // Steps with an error card explain themselves there; the banner is the fallback.
+    const isErrorStep = step.event === "exception" || step.event === "uncaught_exception" || step.event === "instruction_limit_reached";
+    if (isErrorStep && !step.error) {
       const exceptionText = step.exception_msg || "Execution error";
       const banner = h("div", { class: "viz-banner viz-banner-error", role: "alert" },
         h("span", {}, `Line ${step.line || 1}: ${exceptionText}`));
@@ -1678,34 +1686,42 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
     }
 
     if (step.event === "raw_input") {
-      const inputField = h("input", {
-        type: "text",
-        placeholder: "Type input and press Enter...",
-        "aria-label": step.prompt || "Program input",
-      });
-      const form = h("form", {
-        class: "input-prompt-form",
-        onsubmit: (event) => {
-          event.preventDefault();
-          tab.rawInputs.push(inputField.value);
-          persistWorkspace(state);
-          executeTrace("end", true);
-        },
-      },
-      h("label", {}, step.prompt || "input() requested:"),
-      inputField,
-      h("button", { type: "submit", class: "btn btn-primary btn-sm" }, "Send input"));
-      vizAlertHost.append(form);
-      setTimeout(() => inputField.focus(), 20);
+      vizAlertHost.append(buildInputForm(step.prompt, () => executeTrace("end", true)));
     }
+  }
 
-    if (step.stdout && getPreferences().showInlineStdout) {
-      vizAlertHost.append(
-        h("div", { class: "viz-stdout" },
-          h("span", { class: "viz-stdout-label" }, "Print output"),
-          h("pre", {}, step.stdout.trimEnd())),
-      );
-    }
+  /**
+   * A form for a program waiting on input(): the text sent is queued for the active tab and
+   * the code runs again with it.
+   *
+   * Parameters:
+   *     Mandatory:
+   *         - prompt (string | undefined): The text input() was called with.
+   *         - runAgain (function): Runs the code again once the text is queued.
+   * Returns:
+   *     HTMLElement: The form; its field takes the focus once shown.
+   */
+  function buildInputForm(prompt, runAgain) {
+    const tab = currentTab();
+    const inputField = h("input", {
+      type: "text",
+      placeholder: "Type input and press Enter...",
+      "aria-label": prompt || "Program input",
+    });
+    const form = h("form", {
+      class: "input-prompt-form",
+      onsubmit: (event) => {
+        event.preventDefault();
+        tab.rawInputs.push(inputField.value);
+        persistWorkspace(state);
+        runAgain();
+      },
+    },
+    h("label", {}, prompt || "input() requested:"),
+    inputField,
+    h("button", { type: "submit", class: "btn btn-primary btn-sm" }, "Send input"));
+    setTimeout(() => inputField.focus(), 20);
+    return form;
   }
 
   /**
@@ -1866,80 +1882,98 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
   }
 
   /**
-   * Render the Output console tab from fast Run or latest trace stdout.
+   * Render the Output tab: what the program printed up to the step shown, with what the line
+   * that just ran printed tinted (as the Variables view tints what it changed), or the output
+   * of the last Run without preview. A program waiting on input() gets its form here too.
    */
   function renderOutputPanel() {
     const tab = currentTab();
-    clear(outputPanel);
+    clear(outputBody);
     const result = tab.runOutput;
-    const activeTraceStep = tab.trace[tab.curStep];
+    const step = tab.trace[tab.curStep];
 
-    let stdoutText = "";
-    let stderrText = "";
+    let earlier = "";
+    let latest = "";
     let errorText = "";
-    let timingText = "";
-
+    let metaText = "Print output shows here once the preview runs";
+    let inputForm = null;
     if (result !== null) {
-      stdoutText = result.stdout || "";
-      stderrText = result.stderr || "";
-      errorText = result.error || "";
-      timingText = `${result.elapsedMs} ms`;
-    } else if (activeTraceStep) {
-      stdoutText = activeTraceStep.stdout || "";
-      if (activeTraceStep.exception_msg) {
-        errorText = activeTraceStep.exception_msg;
+      earlier = result.stdout || "";
+      const errorParts = [];
+      for (const eachText of [result.stderr, result.error]) {
+        if (eachText) {
+          errorParts.push(eachText);
+        }
       }
-      timingText = `At step ${tab.curStep + 1}`;
+      errorText = errorParts.join("\n");
+      metaText = `Ran without preview in ${result.elapsedMs} ms`;
+      if (result.needInput) {
+        inputForm = buildInputForm(result.prompt, () => executeFastRun());
+      }
+    } else if (step) {
+      const printedNow = step.stdout || "";
+      let printedBefore = "";
+      if (tab.curStep > 0) {
+        printedBefore = tab.trace[tab.curStep - 1].stdout || "";
+      }
+      earlier = printedNow;
+      if (printedNow.startsWith(printedBefore)) {
+        earlier = printedBefore;
+        latest = printedNow.slice(printedBefore.length);
+      }
+      errorText = step.exception_msg || "";
+      metaText = "Printed so far";
+      if (step.event === "raw_input") {
+        inputForm = buildInputForm(step.prompt, () => executeTrace("end", true));
+      }
     }
 
-    const metaRow = h("div", { class: "output-meta" },
-      h("span", {}, timingText || "Print output shows here once the preview runs"),
-      h("div", { class: "btn-row" },
+    const printed = earlier + latest;
+    const box = h("pre", { class: "output-box" }, earlier);
+    if (latest) {
+      box.append(h("mark", { class: "output-new", title: "Printed by the line that just ran" }, latest));
+    }
+    if (errorText) {
+      if (printed && !printed.endsWith("\n")) {
+        box.append("\n");
+      }
+      box.append(h("span", { class: "output-error" }, errorText));
+    }
+    if (!printed && !errorText) {
+      box.classList.add("is-empty");
+      box.textContent = "Nothing printed yet";
+    }
+
+    // The same mark as a value the line before changed in the Variables pane.
+    const metaLabel = h("span", { class: "output-meta-label" }, metaText);
+    if (latest) {
+      metaLabel.append(h("span", { class: "mem-legend-item is-changed" }, "just printed"));
+    }
+    outputBody.append(
+      h("div", { class: "output-meta" },
+        metaLabel,
         h("button", {
           type: "button",
           class: "btn btn-sm",
           onclick: async () => {
-            let textToCopy = stdoutText;
+            let textToCopy = printed;
             if (errorText) {
               textToCopy += `\n${errorText}`;
             }
             await copyToClipboard(textToCopy);
             toast("Copied output");
           },
-        }, icon("copy", 16), "Copy")));
-    outputPanel.append(metaRow);
-
-    if (result && result.needInput) {
-      const fastInput = h("input", { type: "text", placeholder: "Type input..." });
-      outputPanel.append(
-        h("form", {
-          class: "input-prompt-form",
-          onsubmit: (event) => {
-            event.preventDefault();
-            tab.rawInputs.push(fastInput.value);
-            persistWorkspace(state);
-            executeFastRun();
-          },
-        },
-        h("label", {}, result.prompt || "input() requested:"),
-        fastInput,
-        h("button", { type: "submit", class: "btn btn-primary btn-sm" }, "Send")),
-      );
-      setTimeout(() => fastInput.focus(), 20);
+        }, icon("copy", 16), "Copy")),
+      box);
+    if (inputForm !== null) {
+      outputBody.append(inputForm);
     }
-
-    const parts = [];
-    for (const chunk of [stdoutText, stderrText, errorText]) {
-      if (chunk) {
-        parts.push(chunk);
-      }
-    }
-    const combined = parts.join("\n");
-    outputPanel.append(h("pre", { class: "output-box" }, combined || "(no output yet)"));
+    // The newest lines are the ones to see, as in a terminal.
+    box.scrollTop = box.scrollHeight;
 
     const status = getEngineStatus();
     if (status.mode === "pyodide" && state.isBusy) {
-      outputPanel.append(
+      outputBody.append(
         h("button", {
           type: "button",
           class: "btn btn-danger btn-sm",
@@ -2128,7 +2162,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
   }
 
   /**
-   * Trace the file followed by one test case and show it in the memory preview.
+   * Trace the file followed by one test case and show it in the Steps view.
    *
    * Parameters:
    *     Mandatory:
@@ -2141,15 +2175,14 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
       const response = await traceCode({
         code: combined,
         rawInputs: tab.rawInputs,
-        heapPrimitives: getPreferences().heapPrimitives,
       });
       tab.trace = response.trace || [];
       tab.curStep = Math.max(0, tab.trace.length - 1);
       setPreviewStatus("paused", `Test ${index + 1} · ${tab.trace.length} steps`);
       if (PHONE_LAYOUT.matches) {
-        selectMobileTab("memory");
+        selectMobileTab("steps");
       } else {
-        selectRightTab("memory");
+        selectRightTab("steps");
       }
       renderCurrentStep();
     } catch (error) {
@@ -2720,21 +2753,6 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
       actionList.append(menuAction("keyboard", "Keyboard shortcuts", () => openShortcutsModal()));
     }
 
-    const compactSwitch = h("input", {
-      type: "checkbox",
-      class: "switch",
-      role: "switch",
-      checked: activePrefs.compactMode,
-      onchange: () => updatePreferences({ compactMode: compactSwitch.checked }),
-    });
-    const heapSwitch = h("input", {
-      type: "checkbox",
-      class: "switch",
-      role: "switch",
-      checked: activePrefs.heapPrimitives,
-      onchange: () => updatePreferences({ heapPrimitives: heapSwitch.checked }),
-    });
-
     const fontSizeOutput = h("output", { class: "num", "aria-live": "polite" }, `${activePrefs.fontSize} px`);
     const fontStepper = h("div", { class: "popover-stepper" },
       h("button", {
@@ -2804,8 +2822,6 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
     const card = h("div", { class: "popover-card" },
     mobileHeaderNodes,
     actionList,
-    h("label", { class: "popover-row" }, h("span", {}, "Show values inline"), compactSwitch),
-    h("label", { class: "popover-row" }, h("span", {}, "Numbers and strings as objects"), heapSwitch),
     h("div", { class: "popover-row" }, h("span", {}, "Code font size"), fontStepper),
     runtimeNodes);
 
@@ -2855,14 +2871,9 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
       withViewTransition(() => applyLayout(nextPrefs.layoutSplit));
     }
 
-    const tab = currentTab();
     const turnedLiveOn = nextPrefs.liveMode && !previousPrefs.liveMode;
     if (turnedLiveOn && editor.value.trim()) {
       executeTrace(nextPrefs.defaultStep, true);
-      return;
-    }
-    if (nextPrefs.heapPrimitives !== previousPrefs.heapPrimitives && tab.trace.length > 0) {
-      executeTrace(tab.curStep, true);
       return;
     }
 
@@ -3068,7 +3079,6 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
       clear(mobileStudioHost);
     }
     editor.destroy();
-    visualizer.destroy();
   };
 }
 
@@ -3279,12 +3289,8 @@ async function loadWorkspaceWithRoute(routeState) {
  *         - divider (HTMLElement): The split divider.
  *         - paneEditor (HTMLElement): The editor pane whose width or height is set.
  *         - splitElement (HTMLElement): The split container carrying data-layout.
- *     Optional:
- *         - onResizeEnd (Function | null): Callback invoked once resizing settles or resets.
- *     Default:
- *         - onResizeEnd: null
  */
-function setupSplitResizer(divider, paneEditor, splitElement, onResizeEnd = null) {
+function setupSplitResizer(divider, paneEditor, splitElement) {
   let startCoord = 0;
   let startSize = 0;
   let minSize = 260;
@@ -3374,9 +3380,6 @@ function setupSplitResizer(divider, paneEditor, splitElement, onResizeEnd = null
     if (event && divider.hasPointerCapture(event.pointerId)) {
       divider.releasePointerCapture(event.pointerId);
     }
-    if (typeof onResizeEnd === "function") {
-      onResizeEnd();
-    }
   };
 
   divider.addEventListener("pointerup", endDrag);
@@ -3384,9 +3387,6 @@ function setupSplitResizer(divider, paneEditor, splitElement, onResizeEnd = null
   divider.addEventListener("dblclick", () => {
     paneEditor.style.width = "";
     paneEditor.style.height = "";
-    if (typeof onResizeEnd === "function") {
-      onResizeEnd();
-    }
   });
 }
 

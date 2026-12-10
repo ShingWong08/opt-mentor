@@ -12,9 +12,20 @@ import inspect
 import io
 import json
 import math
+import os
 import sys
 import time
 import types
+
+# The runner starts this file with -I, which leaves its own folder off sys.path, and the
+# insight package sits next to it.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    from insight import LineInsight, explainSyntaxError
+except ImportError:
+    # Tracing still works without the value boxes and error cards.
+    LineInsight = None
+    explainSyntaxError = None
 
 # Default upper bound on traced steps to prevent infinite loops from stalling.
 MAX_EXECUTED_STEPS = 1000
@@ -607,6 +618,7 @@ class ExecutionTracer(bdb.Bdb):
         self.done = False
         self.lastExceptionKey: tuple | None = None
         self.hiddenVarNames: set[str] = set()
+        self.insight = None
 
     def _getFrameId(
         self,
@@ -689,7 +701,7 @@ class ExecutionTracer(bdb.Bdb):
 
         if len(self.trace) >= self.maxSteps:
             self.done = True
-            self.trace.append({
+            limitEntry = {
                 "event": "instruction_limit_reached",
                 "line": frame.f_lineno,
                 "func_name": frame.f_code.co_name,
@@ -701,7 +713,10 @@ class ExecutionTracer(bdb.Bdb):
                 "exception_msg": (
                     f"Stopped after {self.maxSteps} steps to prevent an infinite loop."
                 ),
-            })
+            }
+            if self.insight is not None:
+                self.insight.annotateLimit(limitEntry, frame, self.maxSteps)
+            self.trace.append(limitEntry)
             raise StepLimitError()
 
         userFrames: list[types.FrameType] = []
@@ -802,6 +817,15 @@ class ExecutionTracer(bdb.Bdb):
         if exceptionInfo is not None:
             excType, excValue, _ = exceptionInfo
             entry["exception_msg"] = f"{excType.__name__}: {excValue}"
+
+        if self.insight is not None:
+            if eventType == "step_line":
+                self.insight.annotate(entry, frame)
+            if eventType == "return":
+                # A loop that ends the function or script ends with this event, not a line.
+                self.insight.finishPrevious(frame)
+            if exceptionInfo is not None:
+                self.insight.annotateError(entry, frame, exceptionInfo)
 
         self.trace.append(entry)
 
@@ -953,7 +977,7 @@ class ExecutionTracer(bdb.Bdb):
         try:
             compiled = compile(code, "<main>", "exec")
         except SyntaxError as error:
-            return [{
+            syntaxEntry = {
                 "event": "uncaught_exception",
                 "line": error.lineno or 1,
                 "offset": error.offset or 1,
@@ -965,7 +989,13 @@ class ExecutionTracer(bdb.Bdb):
                 "stack_to_render": [],
                 "heap": {},
                 "stdout": "",
-            }]
+            }
+            if explainSyntaxError is not None:
+                syntaxEntry["error"] = explainSyntaxError(error)
+            return [syntaxEntry]
+
+        if LineInsight is not None:
+            self.insight = LineInsight(code)
 
         def customInput(prompt: object = "") -> str:
             """

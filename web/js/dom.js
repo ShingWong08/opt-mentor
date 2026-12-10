@@ -41,6 +41,7 @@ const ICON_PATHS = {
   redo: '<path d="M12.4 6.4H5.8a3.6 3.6 0 1 0 0 7.2h2.8M9.6 3.6l2.8 2.8-2.8 2.8"/>',
   terminal: '<rect x="1.5" y="2.2" width="13" height="11.6" rx="2"/><path d="M4.5 6.2l2.4 2-2.4 2M8.4 10.2h3.1"/>',
   layers: '<path d="M8 1.8l6.5 3.5L8 8.8 1.5 5.3zM1.5 8.5L8 12l6.5-3.5M1.5 11.4L8 14.8l6.5-3.4"/>',
+  steps: '<path d="M1.8 13.6h3.6v-3.4h3.6V6.8h3.6V3.4h1.6"/>',
   flask: '<path d="M5.5 1.8h5M6.6 1.8v3.8L2.8 12a1.4 1.4 0 0 0 1.2 2.1h8a1.4 1.4 0 0 0 1.2-2.1L9.4 5.6V1.8M4.6 10.2h6.8"/>',
   code: '<path d="M5.2 4.2L1.6 8l3.6 3.8M10.8 4.2L14.4 8l-3.6 3.8M9.3 2.8l-2.6 10.4"/>',
   stop: '<rect x="3.5" y="3.5" width="9" height="9" rx="1.6" fill="currentColor" stroke="none"/>',

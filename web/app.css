@@ -931,7 +931,7 @@ html.is-split-resizing * {
 }
 .find-replace-row { display: contents; }
 .find-controls { display: flex; align-items: center; gap: 6px; min-height: 30px; }
-/* Textareas, so a search can hold a line break (Shift+Enter); editor.js adds a row per line. */
+/* Textareas, so a search can hold a line break (Shift+Enter); find/findField.js adds a row per line. */
 .find-bar .find-field {
   width: 100%; min-height: 30px; padding: 4px 8px; resize: none;
   font-family: var(--font-code); font-size: 0.8125rem; line-height: 1.5;
@@ -1009,7 +1009,7 @@ html.is-split-resizing * {
   --indent-guide: color-mix(in srgb, var(--ink) 12%, transparent);
 }
 /* Indent guides: a 1px rule at the start of every indent level, drawn over the first --indent
-   columns. editor.js sets --indent per row and --scroll-x for horizontal scrolling. */
+   columns. editor/gutter.js sets --indent per row, editor/scrolling.js --scroll-x for horizontal scrolling. */
 .line-mark-row {
   height: var(--editor-line-height); width: 100%;
   background-image: repeating-linear-gradient(to right,
@@ -1102,32 +1102,66 @@ html.is-split-resizing * {
 }
 .editor-status-left, .editor-status-right { display: flex; align-items: center; gap: 10px; }
 
-/* Autocomplete and symbol inspection popovers inside the editor */
+/* Suggestions (Tab) and Quick Documentation (Ctrl+Q) at the caret. caretAnchor.js places them
+   under the line, or above it when there is more room, and sets the transform origin to match,
+   so they grow out of the caret. */
 .ac-popup {
-  position: fixed; z-index: 45; min-width: 210px; max-width: min(320px, calc(100vw - 24px));
-  max-height: 220px; overflow-y: auto; padding: 4px;
+  position: fixed; z-index: 45; min-width: 220px; max-width: min(420px, calc(100vw - 16px));
+  max-height: 232px; overflow-y: auto; padding: 4px;
   border-radius: var(--r-md); background: var(--surface); box-shadow: var(--shadow-float);
-  /* Quick, from the caret: suggestions must feel instant. editor.js reuses the open popup
+  /* Quick, from the caret: suggestions must feel instant. The open list is refilled in place
      while you type, so this plays once per opening, not per keystroke. */
-  transform-origin: top left; animation: pop-in 110ms var(--ease-out);
+  animation: pop-in 110ms var(--ease-out);
 }
+/* Kind mark, name, then where it comes from on the right. */
 .ac-item {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%;
-  min-height: 32px; padding: 4px 10px; border: 0; border-radius: var(--r-sm);
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  min-height: 32px; padding: 3px 8px 3px 6px; border: 0; border-radius: var(--r-sm);
   background: transparent; color: var(--ink); font: 400 0.8125rem/1.3 var(--font-code);
   text-align: left; cursor: pointer;
 }
 .ac-item[aria-selected="true"], .ac-item:hover { background: var(--accent-soft); color: var(--ink); }
-.ac-kind { color: var(--ink-3); font-family: var(--font-ui); font-size: 0.75rem; }
-
-.doc-popup {
-  position: fixed; z-index: 45; width: min(380px, calc(100vw - 24px)); max-height: 260px; overflow-y: auto;
-  padding: 12px 14px; border-radius: var(--r-md); background: var(--surface); box-shadow: var(--shadow-float);
-  transform-origin: top left; animation: pop-in 140ms var(--ease-out);
+.ac-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ac-detail {
+  min-width: 0; margin-left: auto; padding-left: 14px; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; color: var(--ink-3); font-size: 0.75rem;
 }
-.doc-popup-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+/* The mark is the item's last span, so the name stays first for the event log; order puts it first. */
+.ac-kind {
+  order: -1; display: grid; place-items: center; flex: none; width: 18px; height: 18px;
+  border-radius: 5px; color: var(--ink-3); background: color-mix(in srgb, currentColor 13%, transparent);
+  font: 600 0.6875rem/1 var(--font-code);
+}
+/* The marks take the colours the same names have in the code. */
+.ac-item[data-kind="function"] .ac-kind { color: var(--tok-fn); }
+.ac-item[data-kind="class"] .ac-kind { color: var(--tok-cls); }
+.ac-item[data-kind="module"] .ac-kind { color: var(--tok-bi); }
+.ac-item[data-kind="variable"] .ac-kind, .ac-item[data-kind="property"] .ac-kind { color: var(--tok-prop); }
+.ac-item[data-kind="param"] .ac-kind { color: var(--tok-self); }
+.ac-item[data-kind="keyword"] .ac-kind { color: var(--tok-kw); }
+
+/* The head stays in view while a long docstring scrolls under it. */
+.doc-popup {
+  position: fixed; z-index: 45; display: flex; flex-direction: column;
+  width: min(440px, calc(100vw - 16px)); max-height: min(320px, calc(100vh - 16px));
+  padding: 8px 8px 12px 14px; border-radius: var(--r-md); background: var(--surface); box-shadow: var(--shadow-float);
+  animation: pop-in 140ms var(--ease-out);
+}
+.doc-popup-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.doc-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; min-width: 0; padding-top: 7px; }
 .doc-sig { font-family: var(--font-code); font-size: 0.8125rem; font-weight: 600; color: var(--accent); overflow-wrap: anywhere; }
-.doc-body { margin: 0; white-space: pre-wrap; color: var(--ink-2); font-size: 0.8125rem; line-height: 1.45; }
+.doc-kind {
+  padding: 1px 7px; border-radius: 999px; background: var(--surface-2);
+  color: var(--ink-3); font-size: 0.6875rem; font-weight: 500;
+}
+.doc-body {
+  min-height: 0; margin: 6px 0 0; padding-right: 6px; overflow-y: auto; white-space: pre-wrap;
+  overflow-wrap: anywhere; color: var(--ink-2); font-size: 0.78125rem; line-height: 1.5;
+}
+/* While it looks up, and when there is nothing to show, the card says so in a quieter voice. */
+.doc-popup[data-state="loading"] .doc-sig, .doc-popup[data-state="empty"] .doc-sig { color: var(--ink-2); }
+.doc-popup[data-state="loading"] .doc-body, .doc-popup[data-state="empty"] .doc-body { color: var(--ink-3); }
+.doc-popup[data-state="loading"] .doc-body { animation: fade-in 400ms 150ms var(--ease-out) backwards; }
 
 /* Mobile Quick-Key Accessory Bar removed in favor of Mobile Live Output Dock */
 .mobile-keybar { display: none; }
@@ -1149,7 +1183,7 @@ html.is-split-resizing * {
 .mobile-file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mobile-reload-btn { margin-left: auto; }
 
-/* Four equal columns, each an icon over its name: the words settle what layers or a flask mean. */
+/* Four equal columns, each an icon over its name: the words settle what a flask means. */
 .mobile-view-tabs {
   display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px;
   height: 60px; padding: 4px 6px;
@@ -1277,23 +1311,11 @@ html.is-split-resizing * {
 
 /* ----------------------------------------------------------- visualizer */
 
-/* Memory, Output and Tests cross-fade as their tab is picked (a panel animates as it is shown). */
+/* The Steps, Output and Tests panels cross-fade as their tab is picked (a panel animates as it is shown). */
 .viz-wrap {
   display: flex; flex-direction: column; gap: 14px; flex: 1 1 auto; min-height: 0;
   animation: fade-in 160ms var(--ease-out);
 }
-
-.viz-context-strip {
-  display: none;
-  padding: 8px 12px; border-radius: var(--r-md);
-  background: var(--editor-bg); box-shadow: inset 0 0 0 1px var(--line);
-  font-family: var(--font-code); font-size: 0.8125rem; line-height: 1.45; font-variant-ligatures: none;
-  overflow-x: auto;
-}
-.ctx-line { display: flex; gap: 10px; padding: 1px 6px; border-radius: 4px; white-space: pre; }
-.ctx-line.is-cur { background: var(--editor-step-cur); }
-.ctx-line.is-prev { background: var(--editor-step-prev); }
-.ctx-lnum { color: var(--ink-3); min-width: 2.5ch; text-align: right; user-select: none; }
 
 .viz-banner {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
@@ -1302,16 +1324,133 @@ html.is-split-resizing * {
 .viz-banner-error { background: var(--bad-soft); color: var(--bad); font-weight: 500; }
 .viz-banner-input { background: var(--yellow-soft); color: var(--yellow-ink); }
 .viz-banner-info { background: var(--accent-soft); color: var(--ink); }
-.viz-stdout {
-  padding: 10px 14px; border-radius: var(--r-md);
-  background: var(--editor-bg); box-shadow: inset 0 0 0 1px var(--line);
+
+/* Steps: the line card above the Variables pane, with a bar between them. With nothing traced
+   yet, the Variables pane holds the empty-state hint on its own. */
+.viz-pane-stack { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+.viz-pane-stack.is-idle :is(.viz-pane-card, .pane-splitter, .mem-head) { display: none; }
+.viz-pane-stack.is-idle .viz-pane-memory { flex: 1 1 0 !important; }
+.viz-pane-stack.is-idle .viz-pane-memory .viz-pane-body { display: grid; }
+.viz-pane-stack.is-resizing { user-select: none; }
+.viz-pane-stack.is-resizing .viz-pane { pointer-events: none; }
+/* A pane fades in as it appears: the card once the first trace arrives. */
+.viz-pane {
+  display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden;
+  border-radius: var(--r-lg); border: 1px solid var(--line); background: var(--surface);
+  animation: fade-in 160ms var(--ease-out);
 }
-.viz-stdout-label {
-  display: block; margin-bottom: 4px; color: var(--ink-3); font-size: 0.75rem; font-weight: 500;
+.viz-pane-head {
+  flex: none; padding: 6px 14px; color: var(--ink-3); font-size: 0.75rem; font-weight: 500;
+  border-bottom: 1px solid var(--line);
 }
-.viz-stdout pre {
-  margin: 0; max-height: 110px; overflow: auto;
-  font-family: var(--font-code); font-size: 0.8125rem; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere;
+.viz-pane-body { flex: 1 1 auto; min-height: 0; overflow: auto; }
+.viz-pane.is-collapsed { flex: 0 0 auto !important; }
+.viz-pane.is-collapsed .viz-pane-head { border-bottom: 0; }
+.viz-pane.is-collapsed .viz-pane-body { display: none; }
+
+.pane-splitter {
+  position: relative; flex: none; display: flex; align-items: center; justify-content: center; gap: 8px;
+  height: 16px; cursor: row-resize; touch-action: none; user-select: none; border-radius: 8px;
+  transition: background-color 140ms var(--ease);
+}
+.pane-splitter::before { content: ""; position: absolute; inset: -4px 0; }
+.pane-splitter:hover, .pane-splitter:focus-visible, .pane-splitter.is-dragging { background: var(--accent-soft); }
+.ps-grip {
+  width: 44px; height: 4px; border-radius: 999px; background: var(--line-strong);
+  transition: background-color 140ms var(--ease), width 140ms var(--ease);
+}
+.pane-splitter:hover .ps-grip, .pane-splitter.is-dragging .ps-grip { width: 58px; background: var(--accent); }
+
+/* The Steps view's card: the line about to run, worked out the way a teacher does it on the
+   board. Each row is the line again with one more layer of parts swapped for their values,
+   innermost first, so every number stays in view. Values are set like code in a quiet well;
+   the ones a row works out are tinted, so the eye can follow the working down the rows. Red is
+   kept for errors only. */
+.viz-pane-card:has(> .lc-card.is-error) { border-color: var(--bad); }
+.lc-card { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 8px 10px 14px 14px; }
+.lc-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 28px; }
+.lc-title { color: var(--ink-3); font: 500 0.75rem/1.3 var(--font-ui); }
+.lc-card.is-error .lc-title { color: var(--bad); }
+.lc-replay { color: var(--ink-3); }
+.lc-rows {
+  margin: 0; padding: 2px 0; list-style: none; overflow-x: auto; overflow-y: hidden;
+  font-family: var(--font-code); font-size: 0.9375rem; line-height: 1.8;
+  white-space: pre; font-variant-ligatures: none; color: var(--ink);
+}
+/* A row still to come keeps its place, so nothing below the rows moves while they play. */
+.lc-row.is-pending { visibility: hidden; }
+
+.lc-slot { position: relative; display: inline-block; }
+.lc-src, .lc-val { display: inline-block; white-space: pre; }
+.lc-val {
+  padding: 0 4px; border-radius: 5px; line-height: 1.5;
+  background-color: var(--surface-2); box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+.lc-val.is-new { background-color: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); }
+/* A slot shows its code until its row folds it, then only its value. */
+.lc-slot:not(.is-folded) > .lc-val,
+.lc-slot.is-folded > .lc-src { position: absolute; left: 0; top: 0; visibility: hidden; pointer-events: none; }
+/* While a slot narrows or widens, what does not fit yet is cut, so nothing overlaps the next word. */
+.lc-slot.is-folding { clip-path: inset(-4px 0); }
+.lc-card.is-playing .lc-slot.is-folded > .lc-src { animation: lc-src-out 240ms var(--ease-out) both; }
+.lc-card.is-playing .lc-slot.is-folded > .lc-val { animation: lc-val-in 360ms var(--ease-out) 60ms both; }
+
+.lc-fault {
+  display: inline-block; padding: 0 4px; margin: 0 -4px; border-radius: 6px;
+  background-color: var(--bad-soft); box-shadow: inset 0 0 0 1.5px var(--bad);
+}
+
+/* What follows the working (the error box, captions, why and try) appears once the last row has
+   folded. A for line's strip shows at once: the item picked is what that line is about. */
+.lc-after, .lc-fault {
+  transition: opacity 240ms var(--ease-out), transform 240ms var(--ease-out),
+    background-color 240ms var(--ease-out), box-shadow 240ms var(--ease-out);
+}
+.lc-card.is-playing:not(.is-settled) .lc-after { opacity: 0; transform: translateY(4px); }
+.lc-card.is-playing:not(.is-settled) .lc-fault { background-color: transparent; box-shadow: inset 0 0 0 1.5px transparent; }
+
+.lc-caption { margin: 6px 0 0; color: var(--ink-2); font: 400 0.8125rem/1.5 var(--font-ui); }
+.lc-loop { margin-top: 8px; }
+.lc-loop .lc-caption { margin-top: 2px; }
+.lc-strip { display: flex; padding: 2px 2px 24px; overflow: auto hidden; }
+.lc-strip.is-done { padding-bottom: 4px; }
+.lc-cells {
+  display: flex; flex: none; margin: 0; padding: 0; list-style: none;
+  border-radius: var(--r-sm); box-shadow: inset 0 0 0 1px var(--line);
+}
+.lc-cell {
+  position: relative; display: flex; flex-direction: column; align-items: center; min-width: 38px;
+  padding: 4px 8px 5px; border-left: 1px solid var(--line);
+  font-family: var(--font-code); font-size: 0.8125rem; line-height: 1.35; white-space: pre;
+}
+.lc-cell:first-child { border-left: 0; }
+.lc-cell-idx { color: var(--ink-3); font-size: 0.6875rem; }
+.lc-cell.is-gap { justify-content: flex-end; min-width: 28px; color: var(--ink-3); }
+.lc-cell.is-current {
+  z-index: 1; border-radius: 6px; border-left-color: transparent;
+  background: var(--accent-soft); box-shadow: 0 0 0 1.5px var(--accent);
+}
+.lc-cell.is-current + .lc-cell { border-left-color: transparent; }
+.lc-cell-name {
+  position: absolute; top: calc(100% + 4px); left: 50%; transform: translateX(-50%);
+  color: var(--accent); font-size: 0.75rem; white-space: nowrap;
+}
+.lc-strip.is-done .lc-cells { opacity: 0.5; }
+
+.lc-details { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; font: 400 0.875rem/1.5 var(--font-ui); }
+.lc-details p { margin: 0; color: var(--ink); }
+.lc-details b { color: var(--bad); font-weight: 600; }
+.lc-hint b { color: var(--accent); }
+.lc-inline { padding: 1px 5px; border-radius: 4px; background: var(--surface-2); font-family: var(--font-code); font-size: 0.8125rem; }
+.lc-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+
+@keyframes lc-src-out {
+  from { visibility: visible; opacity: 1; transform: none; }
+  to { visibility: hidden; opacity: 0; transform: translateY(-4px); }
+}
+@keyframes lc-val-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .lc-card, .lc-card * { animation: none !important; transition: none !important; }
 }
 
 .input-prompt-form {
@@ -1338,17 +1477,6 @@ html.is-split-resizing * {
 }
 
 .viz-alert-host:empty, .viz-input-host:empty { display: none; }
-.viz-canvas {
-  position: relative; flex: 1 1 auto; min-height: 0; padding: 20px;
-  border-radius: var(--r-lg); background: var(--surface); border: 1px solid var(--line);
-  overflow: auto;
-}
-.viz-canvas.is-empty {
-  display: grid; place-items: center;
-  padding: clamp(24px, 6vh, 60px) clamp(16px, 4vw, 40px);
-}
-.viz-canvas.is-empty .viz-arrows { display: none; }
-.viz-canvas.is-empty .viz-columns { min-width: 0; width: 100%; justify-content: center; }
 
 /* Empty state: a small memory diagram, then heading, copy, actions; space grows toward the actions. */
 .viz-empty {
@@ -1386,113 +1514,120 @@ html.is-split-resizing * {
 }
 .viz-empty-keys li { display: inline-flex; align-items: center; gap: 8px; }
 
-.viz-arrows {
-  position: absolute; top: 0; left: 0; pointer-events: none; z-index: 3; overflow: visible;
-}
-.viz-arrow-path {
-  fill: none; stroke: var(--accent-line); stroke-width: 1.75;
-  transition: stroke 140ms var(--ease), stroke-width 140ms var(--ease), opacity 140ms var(--ease);
-}
-.viz-arrow-path.is-hot { stroke: var(--yellow-edge); stroke-width: 2.5; }
-.viz-arrow-path.is-dim { opacity: 0.25; }
-
-.viz-columns {
-  position: relative; z-index: 2;
-  display: flex; align-items: flex-start; gap: 36px; min-width: max-content;
-}
-.viz-col { display: flex; flex-direction: column; gap: 14px; min-width: 240px; }
-.viz-col-head {
-  font-size: 0.8125rem; font-weight: 500; color: var(--ink-3); padding-bottom: 8px;
-  border-bottom: 1px solid var(--line);
+/* The Variables pane: what Python remembers at this step. Each call is a table of its names and
+   values, the running call first. Values sit in the same wells as the line card's, and lists in
+   the same numbered boxes as its loop strip, so a value on the card is easy to find here. Two
+   marks, each a shape as well as a colour: what the line reads gets the accent ring the card
+   gives its values, as the card works it out; what the line before changed gets a yellow
+   underline, and its note says what it was. */
+.mem-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 14px; }
+.mem-legend { display: inline-flex; flex-wrap: wrap; gap: 2px 14px; font-weight: 400; }
+.mem-legend-item { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.mem-legend-item::before { content: ""; flex: none; width: 14px; height: 10px; border-radius: 3px; }
+.mem-legend-item.is-read::before { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); }
+.mem-legend-item.is-changed::before {
+  background: var(--yellow-soft); box-shadow: inset 0 0 0 1px var(--yellow-edge), inset 0 -2px 0 var(--yellow-edge);
 }
 
-/* Frames: one header band (name, variable count), then name/value rows on a two-column grid. */
-.frame-card {
-  min-width: 240px; border-radius: var(--r-md); background: var(--canvas);
-  border: 1px solid var(--line-strong); overflow: hidden;
-  transition: border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+.mem-view { padding: 12px; }
+.mem-view.is-empty { display: grid; place-items: center; padding: clamp(24px, 6vh, 60px) clamp(16px, 4vw, 40px); }
+.mem-frames { display: flex; flex-direction: column; gap: 12px; }
+/* A call is a box: the running one ringed in the accent, a finished call that a closure keeps
+   dashed. Its rows are clipped to its corners. */
+.mem-frame { border: 1px solid var(--line); border-radius: var(--r-md); overflow: clip; }
+.mem-frame.is-running { border-color: var(--accent-line); }
+.mem-frame.is-closure { border-style: dashed; }
+.mem-frame-head {
+  display: flex; align-items: center; gap: 8px; margin: 0; padding: 7px 12px;
+  color: var(--ink-2); font: 500 0.8125rem/1.3 var(--font-ui); letter-spacing: 0;
 }
-.frame-card.is-active { border-color: var(--accent-line); box-shadow: var(--shadow-lift); }
-.frame-card.is-zombie { opacity: 0.8; border-style: dashed; }
-.frame-head {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  min-height: 40px; padding: 0 12px 0 14px;
-  background: var(--track); border-bottom: 1px solid var(--line);
+.mem-frame-head code { color: var(--ink); font: 600 0.8125rem/1.3 var(--font-code); }
+.mem-frame-status {
+  padding: 1px 8px; border-radius: 999px; background: var(--track);
+  color: var(--ink-3); font-size: 0.6875rem; font-weight: 500;
 }
-.frame-head-title {
-  display: inline-flex; align-items: center; gap: 8px; min-width: 0;
-  color: var(--ink); font: 500 0.875rem/1.2 var(--font-ui);
-}
-.frame-head-title code { font-size: 0.875rem; font-weight: 600; }
-.frame-active-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex: none; }
-.frame-head-meta { display: inline-flex; align-items: center; gap: 8px; flex: none; }
-.frame-count { color: var(--ink-3); font-size: 0.75rem; font-variant-numeric: tabular-nums; }
-.frame-badge {
-  padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent);
-  font-family: var(--font-ui); font-size: 0.6875rem; font-weight: 500;
-}
-.frame-rows { display: grid; }
-.var-row {
-  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 20px;
-  min-height: 36px; padding: 6px 12px 6px 14px; border-top: 1px solid var(--line);
-  font-family: var(--font-code); font-size: 0.84375rem; line-height: 1.4;
-  transition: background-color 120ms var(--ease);
-}
-.var-row:first-child { border-top: 0; }
-.var-row:hover { background: var(--track); }
-.var-row.is-changed { background: var(--yellow-soft); }
-.var-row.is-changed .var-name { color: var(--ink); }
-.var-name { color: var(--ink-2); overflow-wrap: anywhere; }
-.var-val { color: var(--ink); text-align: right; max-width: 180px; overflow-wrap: anywhere; }
-.var-val-str { color: var(--tok-str); }
-.var-val-num { color: var(--tok-num); }
-.var-val-kw { color: var(--tok-const); }
-.var-return .var-name { color: var(--ok); font-family: var(--font-ui); font-weight: 500; }
-.var-row > .ref-port { justify-self: end; }
+.mem-frame.is-running .mem-frame-status { background: var(--accent-soft); color: var(--accent); }
+.mem-none { margin: 0; padding: 6px 12px 8px; color: var(--ink-3); font-size: 0.8125rem; }
 
-.ref-port {
-  display: inline-flex; align-items: center; justify-content: center;
-  width: 18px; height: 18px; border-radius: 50%; cursor: pointer;
-  background: var(--accent-soft);
+/* Names on the left, values on the right. Each row is a subgrid, so it can be tinted whole. */
+.mem-table { display: grid; grid-template-columns: fit-content(40%) minmax(0, 1fr); column-gap: 14px; }
+.mem-entry {
+  display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center;
+  min-height: 34px; padding: 4px 12px; border-top: 1px solid var(--line);
 }
-.ref-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
-.ref-badge {
-  display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 999px;
-  background: var(--accent-soft); color: var(--accent); font-size: 0.75rem; font-weight: 500;
+.mem-key { color: var(--ink-2); font: 400 0.8125rem/1.4 var(--font-code); overflow-wrap: anywhere; }
+.mem-key.is-index { color: var(--ink-3); font-size: 0.75rem; font-variant-numeric: tabular-nums; }
+.mem-key.is-return { color: var(--ok); font-family: var(--font-ui); font-weight: 500; }
+.mem-value {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0;
+  font-family: var(--font-code); font-size: 0.8125rem; line-height: 1.5; font-variant-ligatures: none;
+}
+.mem-value > * { min-width: 0; max-width: 100%; }
+.mem-value > .lc-val { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* A dict or an object is a boxed table of its own, so it reads as one thing a name holds. It is
+   only as wide as it needs to be, so its keys take their full width and the values give way. */
+.mem-table.is-boxed {
+  grid-template-columns: auto minmax(0, 1fr); column-gap: 10px;
+  border: 1px solid var(--line-strong); border-radius: var(--r-sm);
+  background: var(--surface-2); overflow: clip;
+}
+.mem-table.is-boxed > .mem-entry { min-height: 30px; padding: 3px 10px; }
+.mem-table.is-boxed > .mem-entry:first-child { border-top: 0; }
+.mem-table.is-boxed > .mem-none { grid-column: 1 / -1; padding: 4px 10px 6px; }
+.mem-table-title { grid-column: 1 / -1; padding: 5px 10px 4px; color: var(--ink-3); font: 500 0.75rem/1.3 var(--font-ui); }
+.mem-table-title code { color: var(--ink-2); font-weight: 600; }
+
+/* A list of plain values: the loop strip's boxes. The padding leaves room for a ring. */
+.mem-strip {
+  display: flex; align-items: center; gap: 8px;
+  max-width: calc(100% + 8px); margin: -4px; padding: 4px; overflow-x: auto;
+}
+.mem-strip .lc-cell { min-width: 34px; padding: 3px 8px 4px; }
+.mem-type { flex: none; color: var(--ink-3); font: 400 0.75rem/1.3 var(--font-ui); }
+
+.mem-alias, .mem-note {
+  display: inline-block; padding: 1px 8px; border-radius: 6px;
+  color: var(--ink-2); font: 400 0.8125rem/1.5 var(--font-ui);
+}
+.mem-alias { padding: 0 7px; border: 1px dashed var(--line-strong); }
+.mem-alias code, .mem-note code { color: var(--ink); font-family: var(--font-code); }
+.mem-change { color: var(--yellow-ink); font: 500 0.75rem/1.4 var(--font-ui); white-space: nowrap; }
+.mem-change code, .mem-change code * { color: inherit; font-family: var(--font-code); font-weight: 400; }
+
+/* What the line before changed. */
+.mem-view .lc-val.is-changed, .mem-note.is-changed, .mem-strip.is-changed > .lc-cells {
+  background-color: var(--yellow-soft); box-shadow: inset 0 0 0 1px var(--yellow-edge), inset 0 -2px 0 var(--yellow-edge);
+}
+.mem-alias.is-changed, .mem-table.is-boxed.is-changed {
+  border-color: var(--yellow-edge); background-color: var(--yellow-soft); box-shadow: inset 0 -1px 0 var(--yellow-edge);
+}
+.mem-strip .lc-cell:is(.is-changed, .is-read) { z-index: 1; border-left-color: transparent; border-radius: 6px; }
+.mem-strip .lc-cell:is(.is-changed, .is-read) + .lc-cell { border-left-color: transparent; }
+.mem-strip .lc-cell.is-changed {
+  background: var(--yellow-soft); box-shadow: inset 0 0 0 1px var(--yellow-edge), inset 0 -2px 0 var(--yellow-edge);
 }
 
-.heap-card {
-  border-radius: var(--r-md); background: var(--surface-2);
-  border: 1px solid var(--line-strong); overflow: hidden;
-  transition: border-color 140ms var(--ease), background-color 140ms var(--ease);
+/* What the line reads. Set after the change marks: a value the line before changed and this
+   line reads shows the read, and its note still says what it was. */
+.mem-entry.is-read { background-color: color-mix(in srgb, var(--accent) 7%, transparent); }
+.mem-entry.is-read > .mem-key { color: var(--accent); font-weight: 600; }
+.mem-view .lc-val.is-read, .mem-note.is-read, .mem-strip.is-read > .lc-cells {
+  background-color: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent);
 }
-.heap-card.is-hot { border-color: var(--yellow-edge); background: color-mix(in srgb, var(--yellow) 10%, var(--surface-2)); }
-.heap-head {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  min-height: 30px; padding: 0 10px; background: var(--track); border-bottom: 1px solid var(--line);
-  color: var(--ink-2); font: 500 0.75rem/1.2 var(--font-ui);
+.mem-alias.is-read, .mem-table.is-boxed.is-read {
+  border-style: solid; border-color: var(--accent); background-color: var(--accent-soft); box-shadow: none;
 }
-.heap-seq { display: flex; flex-wrap: nowrap; }
-.heap-cell {
-  display: flex; flex-direction: column; align-items: center; min-width: 40px;
-  padding: 5px 8px; border-left: 1px solid var(--line);
-  font-family: var(--font-code); font-size: 0.8125rem;
-}
-.heap-cell:first-child { border-left: 0; }
-.heap-idx { font-size: 0.6875rem; color: var(--ink-3); margin-bottom: 2px; }
+.mem-strip .lc-cell.is-read { background: var(--accent-soft); box-shadow: 0 0 0 1.5px var(--accent); }
 
-.heap-kv { display: grid; }
-.heap-kv-row {
-  display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; align-items: center;
-  padding: 5px 10px; border-top: 1px solid var(--line);
-  font-family: var(--font-code); font-size: 0.8125rem;
+/* As the card shows a value, the box it came from pops (a small one) or glows (a large one). */
+.mem-view :is(.lc-val, .lc-cell).is-rippling { animation: mem-read-pop 480ms var(--ease-out); }
+.mem-view :is(.mem-table, .mem-alias, .mem-note).is-rippling,
+.mem-strip.is-rippling > .lc-cells { animation: mem-read-glow 600ms var(--ease-out); }
+@keyframes mem-read-pop {
+  from { transform: scale(1.12); background-color: color-mix(in srgb, var(--accent) 40%, var(--surface)); }
 }
-.heap-kv-row:first-child { border-top: 0; }
-.heap-key { color: var(--ink-2); }
-.heap-val { text-align: right; }
-.heap-fn-body { padding: 7px 10px; font-family: var(--font-code); font-size: 0.8125rem; color: var(--tok-fn); }
-.heap-pprint { padding: 7px 10px; font-family: var(--font-code); font-size: 0.8125rem; border-bottom: 1px solid var(--line); }
-.heap-empty { padding: 7px 12px; color: var(--ink-3); font-size: 0.8125rem; font-style: italic; }
+@keyframes mem-read-glow { from { background-color: color-mix(in srgb, var(--accent) 26%, var(--surface)); } }
 
 /* Floating Step Scrubber Dock */
 .step-dock {
@@ -1520,14 +1655,27 @@ html.is-split-resizing * {
   background: var(--bad); transform: translateX(-50%);
 }
 
-/* Output & Test Cases */
+/* Output: what was printed up to the step shown, over the step controls. What the line that
+   just ran printed takes the Variables pane's "just changed" mark. */
+.output-body { display: flex; flex-direction: column; gap: 10px; flex: 1 1 auto; min-height: 0; }
 .output-box {
-  min-height: 160px; margin: 0; padding: 14px 16px;
+  flex: 1 1 auto; min-height: 160px; margin: 0; padding: 14px 16px; overflow: auto;
   border-radius: var(--r-md); background: var(--editor-bg); box-shadow: inset 0 0 0 1px var(--line);
   font-family: var(--font-code); font-size: 0.875rem; line-height: 1.55;
   white-space: pre-wrap; overflow-wrap: anywhere;
 }
-.output-meta { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; color: var(--ink-3); font-size: 0.8125rem; }
+.output-box.is-empty { color: var(--ink-3); font-family: var(--font-ui); }
+.output-new {
+  border-radius: 3px; background: var(--yellow-soft); color: inherit;
+  box-shadow: inset 0 -2px 0 var(--yellow-edge);
+  -webkit-box-decoration-break: clone; box-decoration-break: clone;
+}
+.output-error { color: var(--bad); }
+.output-meta {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  color: var(--ink-3); font-size: 0.8125rem;
+}
+.output-meta-label { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 14px; }
 
 .tests-stack { display: grid; gap: 12px; }
 .test-card {
@@ -1910,19 +2058,10 @@ html.is-split-resizing * {
 /* The find bar unrolls down from the tab row when it opens, out of the editor's top edge. */
 .find-bar { animation: find-in 160ms var(--ease-out); }
 
-/* A frame or object made by the step just taken grows in, so a call or a new list is easy to spot.
-   Only shrunk, never moved, so it cannot reach past the canvas and flash its scrollbars. */
-.viz-canvas.is-stepping .frame-card.is-new { transform-origin: top center; animation: pop-in 240ms var(--ease-out); }
-.viz-canvas.is-stepping .heap-card.is-new { transform-origin: left center; animation: pop-in 240ms var(--ease-out); }
-
 /* Pages: each route replaces main's children, so the new page settles in by itself.
-   Studio only fades: a moving ancestor would shift the editor and the memory arrows. */
+   Studio only fades: a moving ancestor would shift the editor. */
 main > * { animation: fade-in 220ms var(--ease-out); }
 body[data-mode="page"] main > * { animation: page-in 280ms var(--ease-out); }
-
-/* Stepping through a trace: a value that just changed lights up, then settles to its tint.
-   studio.js sets .is-stepping only for a step taken in the same run, not for live re-runs. */
-.viz-canvas.is-stepping .var-row.is-changed { animation: value-flash 700ms var(--ease-out); }
 
 /* Docking the preview (Alt+Arrow) glides both panes to their new places. Snapshots keep their
    size and are clipped instead of stretched, so code never smears while it moves. */
@@ -1950,7 +2089,6 @@ body[data-mode="page"] main > * { animation: page-in 280ms var(--ease-out); }
 @keyframes pop-out { to { opacity: 0; transform: scale(0.96); } }
 /* Ends on inset(0), not the default none: a clip can only be tweened into another shape. */
 @keyframes find-in { from { opacity: 0; clip-path: inset(0 0 100% 0); } to { clip-path: inset(0); } }
-@keyframes value-flash { from { background-color: color-mix(in srgb, var(--yellow) 45%, transparent); } }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 /* -------------------------------------------------------------- responsive */
@@ -2048,14 +2186,14 @@ body[data-mode="page"] main > * { animation: page-in 280ms var(--ease-out); }
     background: var(--accent-fill); color: var(--on-accent); box-shadow: none;
   }
   .mobile-dock .step-counter { min-width: 6ch; color: var(--ink-2); font-size: 0.875rem; text-align: right; }
-  /* Tests run on their own; stepping only belongs to the code, memory and output views. */
+  /* Tests run on their own; stepping only belongs to the Code, Steps and Output views. */
   .studio-split[data-mobile-tab="tests"] ~ .mobile-dock .step-dock { display: none; }
 
   .studio-split, .studio-split[data-layout] { flex-direction: column; width: 100%; max-width: 100%; overflow: hidden; }
   .pane-editor, .pane-right, .studio-split[data-layout] .pane-editor {
     width: 100% !important; max-width: 100%; height: auto !important; min-width: 0; min-height: 0; flex: 1 1 auto;
   }
-  .viz-canvas, .console-pane, .tests-pane { max-width: 100%; min-width: 0; }
+  .console-pane, .tests-pane { max-width: 100%; min-width: 0; }
   .studio-split[data-mobile-tab="code"] .pane-right { display: none; }
   .studio-split:not([data-mobile-tab="code"]) .pane-editor { display: none; }
   /* On a phone the Code and preview tabs swap whole panes; the one shown fades in. */
@@ -2076,12 +2214,7 @@ body[data-mode="page"] main > * { animation: page-in 280ms var(--ease-out); }
 
   .right-body { padding: 12px; }
   .viz-wrap { gap: 12px; }
-  .viz-canvas { padding: 14px; border-radius: var(--r-md); }
-  .viz-context-strip { display: block; }
-  /* Frames and objects stay side by side (the arrows run left to right), but when they are
-     narrower than the phone the last column takes up the slack instead of leaving a gap. */
-  .viz-columns { gap: 20px; width: max-content; min-width: 100%; }
-  .viz-col:last-child { flex: 1 1 auto; }
+  .mem-view { padding: 10px; }
 
   .page-header { margin-bottom: 20px; }
   .filter-bar input[type="search"] { flex: 1 1 100%; max-width: none; }
@@ -2141,9 +2274,11 @@ body[data-mode="page"] main > * { animation: page-in 280ms var(--ease-out); }
 }
 
 @media (forced-colors: active) {
-  .btn, .frame-card, .heap-card, .example-card, .library-row, .step-dock, .engine-pill {
+  .btn, .lc-cells, .example-card, .library-row, .step-dock, .engine-pill {
     border: 1px solid CanvasText;
   }
+  /* System colours drop the tints, so what the line reads is outlined instead. */
+  .mem-view .is-read:not(.mem-entry) { outline: 2px solid Highlight; outline-offset: -2px; }
   /* System colours drop the pills' fill, so an outline marks the chosen option instead. */
   .seg-tab[aria-selected="true"]::before, .seg-control-btn[aria-pressed="true"]::before {
     border: 2px solid Highlight;

@@ -1,0 +1,162 @@
+"""
+The traced script, read by line: the statement on each line, the loops around it, and
+character columns. ast columns count UTF-8 bytes, so without the conversion every span after
+Chinese text would be shifted.
+"""
+
+import ast
+
+# Statements whose body runs again and again.
+LOOP_TYPES = (ast.While, ast.For, ast.AsyncFor)
+# A loop outside these does not belong to the code inside them.
+SCOPE_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+
+
+class SourceMap:
+    """
+    The parsed script: the first statement on each line and each node's parent.
+    """
+
+    def __init__(self, code: str) -> None:
+        """
+        Parse the script once for the whole trace.
+
+        Parameters:
+            Mandatory:
+                - code (str): The script. It already compiled, so it parses.
+        """
+
+        self.code = code
+        self.lines = code.splitlines()
+        self.tree = ast.parse(code)
+        self.statementByLine: dict[int, ast.stmt] = {}
+        self.parentByNode: dict[ast.AST, ast.AST] = {}
+        self.loopsByLine: dict[int, list[ast.stmt]] = {}
+
+        # ast.walk goes outside in, so "if x: y = 1" maps its line to the if.
+        for eachNode in ast.walk(self.tree):
+            for eachChild in ast.iter_child_nodes(eachNode):
+                self.parentByNode[eachChild] = eachNode
+            if isinstance(eachNode, ast.stmt) and eachNode.lineno not in self.statementByLine:
+                self.statementByLine[eachNode.lineno] = eachNode
+
+    def lineText(self, lineNo: int) -> str:
+        """
+        One line of the script.
+
+        Parameters:
+            Mandatory:
+                - lineNo (int): 1-based line number.
+        Returns:
+            str: The line, or "" past the end.
+        """
+
+        if 1 <= lineNo <= len(self.lines):
+            return self.lines[lineNo - 1]
+        return ""
+
+    def charColumn(self, lineNo: int, byteColumn: int) -> int:
+        """
+        Turn an ast column, counted in UTF-8 bytes, into a character index on the line.
+
+        Parameters:
+            Mandatory:
+                - lineNo (int): 1-based line number.
+                - byteColumn (int): Column from an ast node.
+        Returns:
+            int: The same place counted in characters.
+        """
+
+        encoded = self.lineText(lineNo).encode("utf-8")
+        return len(encoded[:byteColumn].decode("utf-8", errors = "ignore"))
+
+    def spanOnLine(self, node: ast.AST, lineNo: int) -> tuple[int, int] | None:
+        """
+        Where a node sits on one line, in characters.
+
+        Parameters:
+            Mandatory:
+                - node (ast.AST): An expression or statement.
+                - lineNo (int): The line it should be on.
+        Returns:
+            tuple[int, int] | None: (start, end), or None when the node is not on that line alone.
+        """
+
+        if getattr(node, "lineno", None) != lineNo or getattr(node, "end_lineno", None) != lineNo:
+            return None
+        return (self.charColumn(lineNo, node.col_offset), self.charColumn(lineNo, node.end_col_offset))
+
+    def sourceOf(self, node: ast.AST) -> str:
+        """
+        A node's source text, as written.
+
+        Parameters:
+            Mandatory:
+                - node (ast.AST): Any node with a position.
+        Returns:
+            str: Its text, or "" when it has none.
+        """
+
+        return ast.get_source_segment(self.code, node) or ""
+
+    def enclosingLoops(self, lineNo: int) -> list[ast.stmt]:
+        """
+        The loops whose body holds the statement on a line, outermost first, stopping at the
+        function or class around it.
+
+        Parameters:
+            Mandatory:
+                - lineNo (int): 1-based line number.
+        Returns:
+            list[ast.stmt]: For and While statements; [] outside any loop.
+        """
+
+        if lineNo in self.loopsByLine:
+            return self.loopsByLine[lineNo]
+        loops = []
+        node = self.statementByLine.get(lineNo)
+        while node is not None:
+            parent = self.parentByNode.get(node)
+            if parent is None or isinstance(parent, SCOPE_TYPES):
+                break
+            if isinstance(parent, LOOP_TYPES) and isInList(node, parent.body):
+                loops.append(parent)
+            node = parent
+        loops.reverse()
+        self.loopsByLine[lineNo] = loops
+        return loops
+
+
+def isInList(node: ast.AST, nodes: list[ast.AST]) -> bool:
+    """
+    Whether a node is one of a list of nodes, by identity.
+
+    Parameters:
+        Mandatory:
+            - node (ast.AST): The node.
+            - nodes (list[ast.AST]): e.g. a statement's body.
+    Returns:
+        bool: True when it is in the list.
+    """
+
+    for eachNode in nodes:
+        if eachNode is node:
+            return True
+    return False
+
+
+def isLineInBlock(statements: list[ast.stmt], lineNo: int) -> bool:
+    """
+    Whether a line falls inside a block of statements, such as an if's body.
+
+    Parameters:
+        Mandatory:
+            - statements (list[ast.stmt]): The block; may be empty.
+            - lineNo (int): 1-based line number.
+    Returns:
+        bool: True when the line is between the block's first and last line.
+    """
+
+    if not statements:
+        return False
+    return statements[0].lineno <= lineNo <= statements[-1].end_lineno

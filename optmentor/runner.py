@@ -14,7 +14,7 @@ from types import ModuleType
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 TRACER_PATH = ROOT_DIR / "web" / "py" / "tracer.py"
-ANALYZER_PATH = ROOT_DIR / "web" / "py" / "analyzer.py"
+ANALYSIS_DIR = ROOT_DIR / "web" / "py" / "analysis"
 
 # Subprocess timeout long enough for complex traces, short enough to catch infinite loops.
 TIMEOUT_SECONDS = 6.0
@@ -193,7 +193,7 @@ def executeComplete(
         dict: {"suggestions": list[dict]}.
     """
 
-    return {"suggestions": _loadAnalyzer().completeCode(code, lineNumber, columnOffset)}
+    return {"suggestions": _loadAnalysis().completeCode(code, lineNumber, columnOffset)}
 
 
 def executeInspect(
@@ -213,23 +213,29 @@ def executeInspect(
         dict: {"symbol": dict | None}.
     """
 
-    return {"symbol": _loadAnalyzer().inspectSymbol(code, lineNumber, columnOffset)}
+    return {"symbol": _loadAnalysis().inspectSymbol(code, lineNumber, columnOffset)}
 
 
 @cache
-def _loadAnalyzer() -> ModuleType:
+def _loadAnalysis() -> ModuleType:
     """
-    Load web/py/analyzer.py once, from its file path.
-    It only parses code with ast and reads allow-listed stdlib modules, never runs user code,
-    so it is safe in the server process; a subprocess per keystroke cost ~95 ms on Windows.
-    Loading by path avoids clashing with an installed package named "web".
+    Load the web/py/analysis package once, from its folder.
+    It only parses code and reads allow-listed stdlib modules, never runs user code, so it is
+    safe in the server process; a subprocess per keystroke cost ~95 ms on Windows.
+    Loading by path avoids clashing with an installed package named "web" or "analysis".
 
     Returns:
-        ModuleType: The analyzer module (completeCode, inspectSymbol).
+        ModuleType: The analysis package (completeCode, inspectSymbol).
     """
 
-    spec = importlib.util.spec_from_file_location("optmentor_analyzer", ANALYZER_PATH)
-    analyzer = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(analyzer)
+    spec = importlib.util.spec_from_file_location(
+        "optmentor_analysis",
+        ANALYSIS_DIR / "__init__.py",
+        submodule_search_locations = [str(ANALYSIS_DIR)],
+    )
+    analysis = importlib.util.module_from_spec(spec)
+    # The package's own "from .parse import ..." look it up here.
+    sys.modules[spec.name] = analysis
+    spec.loader.exec_module(analysis)
 
-    return analyzer
+    return analysis
