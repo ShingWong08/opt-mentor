@@ -57,14 +57,19 @@ class LineInsight:
         self.unwindingError: BaseException | None = None
         self.handlers: list[ast.ExceptHandler] = []
         self.classKeys: set[tuple[str, int]] = set()
+        # (name, first line) -> def, as a function's code names it, to find its parameters.
+        self.functionByKey: dict[tuple[str, int], ast.FunctionDef | ast.AsyncFunctionDef] = {}
         for eachNode in ast.walk(self.sourceMap.tree):
             if isinstance(eachNode, ast.ExceptHandler):
                 self.handlers.append(eachNode)
-            elif isinstance(eachNode, ast.ClassDef):
+            elif isinstance(eachNode, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                 firstLine = eachNode.lineno
                 if eachNode.decorator_list:
                     firstLine = eachNode.decorator_list[0].lineno
-                self.classKeys.add((eachNode.name, firstLine))
+                if isinstance(eachNode, ast.ClassDef):
+                    self.classKeys.add((eachNode.name, firstLine))
+                else:
+                    self.functionByKey[(eachNode.name, firstLine)] = eachNode
 
     def compileScript(self) -> types.CodeType | None:
         """
@@ -164,9 +169,76 @@ class LineInsight:
             self.recorder.notePrinted(entry["stdout"])
             self.recorder.drain(frame)
             self.recorder.printingWindow = None
-            entry["note"] = self.callNote(frame)
+            note = self.callNote(frame)
+            entry["note"] = note
+            if note["kind"] == "call":
+                self.addParameterParts(entry, frame, note)
         except Exception:
             return
+
+    def addParameterParts(self, entry: dict, frame: types.FrameType, note: dict) -> None:
+        """
+        Put the values a call passed in place of the parameters on the def line, so
+        def area(width, height): reads def area(3, 4): and the sentence only names the caller.
+
+        Parameters:
+            Mandatory:
+                - entry (dict): The call step; gets "parts", and the def line as its "line"
+                  when Python reported a decorator line.
+                - frame (FrameType): The new frame.
+                - note (dict): The step's call note; each argument placed on the line gets
+                  "isPlaced".
+        """
+
+        code = frame.f_code
+        function = self.functionByKey.get((code.co_name, code.co_firstlineno))
+        if function is None:
+            return
+        lineNo = entry.get("line")
+        # Python reports a decorated function's call on its first decorator; the def line,
+        # where the parameters are, is the one the step shows.
+        if function.decorator_list and lineNo == code.co_firstlineno:
+            lineNo = function.lineno
+            entry["line"] = lineNo
+        if lineNo != function.lineno:
+            return
+
+        # Each parameter's slot runs from its name to the end of its default, if it has one:
+        # "height: float = 2" is swapped as a whole for the value it got.
+        arguments = function.args
+        positional = arguments.posonlyargs + arguments.args
+        slotEnds = {}
+        firstWithDefault = len(positional) - len(arguments.defaults)
+        for eachParameter, eachDefault in zip(positional[firstWithDefault:], arguments.defaults):
+            slotEnds[eachParameter] = eachDefault
+        for eachParameter, eachDefault in zip(arguments.kwonlyargs, arguments.kw_defaults):
+            if eachDefault is not None:
+                slotEnds[eachParameter] = eachDefault
+        parameters = positional + arguments.kwonlyargs
+        if arguments.vararg is not None:
+            parameters.append(arguments.vararg)
+        if arguments.kwarg is not None:
+            parameters.append(arguments.kwarg)
+        argumentByName = {}
+        for eachArgument in note["arguments"]:
+            argumentByName[eachArgument["name"]] = eachArgument
+
+        parts = []
+        for eachParameter in parameters:
+            argument = argumentByName.get(eachParameter.arg)
+            last = slotEnds.get(eachParameter, eachParameter)
+            if argument is None or eachParameter.lineno != lineNo or last.end_lineno != lineNo:
+                continue
+            parts.append({
+                "start": self.sourceMap.charColumn(lineNo, eachParameter.col_offset),
+                "end": self.sourceMap.charColumn(lineNo, last.end_col_offset),
+                "text": argument["text"],
+                "kind": argument["kind"],
+                "name": eachParameter.arg,
+            })
+            argument["isPlaced"] = True
+        if parts:
+            entry["parts"] = parts
 
     def annotateReturn(self, entry: dict, frame: types.FrameType, returnValue: object) -> None:
         """
@@ -368,7 +440,7 @@ class LineInsight:
             return
 
         entry["augmented"] = {
-            "target": self.sourceMap.sourceOf(statement.target),
+            "target": self.targetText(statement.target, window),
             "operator": symbol,
             "before": before,
             "value": operand,
@@ -376,6 +448,26 @@ class LineInsight:
             "isLiteral": isinstance(statement.value, ast.Constant),
             "after": after,
         }
+
+    def targetText(self, target: ast.expr, window: Window) -> str:
+        """
+        An assignment target with its keys worked out, so counts[key] += 1 is spelled out as
+        counts['a'] = 0 + 1.
+
+        Parameters:
+            Mandatory:
+                - target (ast.expr): The target, e.g. a name or a subscript.
+                - window (Window): The line's closed window, with the keys' values.
+        Returns:
+            str: The target as code, each key as its value where it is known.
+        """
+
+        if not isinstance(target, ast.Subscript):
+            return self.sourceMap.sourceOf(target)
+        keyText = self.recorder.textOf(window, target.slice)
+        if keyText is None:
+            keyText = self.sourceMap.sourceOf(target.slice)
+        return self.targetText(target.value, window) + "[" + keyText + "]"
 
     def markCaught(self, frame: types.FrameType) -> None:
         """

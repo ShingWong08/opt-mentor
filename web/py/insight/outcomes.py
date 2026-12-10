@@ -47,7 +47,7 @@ def addBranchOutcome(
         kind = "while"
     entry["branch"] = {"kind": kind, "taken": isTaken}
 
-    span = sourceMap.spanOnLine(statement.test, entry["line"])
+    span = sourceMap.placeIn(statement.test, entry["line"], entry.get("endLine", entry["line"]))
     if span is None:
         return
     # A condition the evaluator knew already has its box, in its place in the evaluation order.
@@ -93,7 +93,8 @@ def addLoopOutcome(
         evaluator = LineEvaluator(frame)
         loop["count"] = count + 1
         loop["value"] = shortRepr(evaluator.visit(statement.target))
-        loop["targetParts"] = targetPartsOf(sourceMap, evaluator, statement.target, entry["line"])
+        lines = (entry["line"], entry.get("endLine", entry["line"]))
+        loop["targetParts"] = targetPartsOf(sourceMap, evaluator, statement.target, lines)
 
     # The items of a dict or of enumerate(A) have no positions of their own to show.
     showPositions = True
@@ -119,7 +120,7 @@ def targetPartsOf(
     sourceMap: SourceMap,
     evaluator: LineEvaluator,
     target: ast.expr,
-    lineNo: int,
+    lines: tuple[int, int],
 ) -> list[dict]:
     """
     The values the loop variables got this round, placed where they sit on the line, so
@@ -130,7 +131,7 @@ def targetPartsOf(
             - sourceMap (SourceMap): The traced script.
             - evaluator (LineEvaluator): Reads the frame's variables.
             - target (ast.expr): The loop's target, e.g. a name or a tuple of names.
-            - lineNo (int): The for line.
+            - lines (tuple[int, int]): The first and last line of the for header.
     Returns:
         list[dict]: {"start", "end", "text", "name"} per name, in order; one part over the
         whole target, without a name, when it is not a name or a flat tuple of names; [] when
@@ -143,7 +144,7 @@ def targetPartsOf(
 
     parts = []
     for eachName in names:
-        span = sourceMap.spanOnLine(eachName, lineNo)
+        span = sourceMap.placeIn(eachName, lines[0], lines[1])
         text = shortRepr(evaluator.visit(eachName))
         if not isinstance(eachName, ast.Name) or span is None or text is None:
             parts = []
@@ -153,7 +154,7 @@ def targetPartsOf(
         return parts
 
     # e.g. for i, (a, b) in ...: the item as a whole goes in place of the target.
-    span = sourceMap.spanOnLine(target, lineNo)
+    span = sourceMap.placeIn(target, lines[0], lines[1])
     text = shortRepr(evaluator.visit(target))
     if span is None or text is None:
         return []

@@ -1631,7 +1631,14 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
     memoryView.render(step, prevStep);
     // Autoplay moves on faster than a line's working plays, so it shows each line worked out.
     const isCardShown = state.rightTab === "steps";
-    lineCard.render(step, editor.value.split("\n")[(step.line || 1) - 1], {
+    // A statement over several lines is shown whole, so its values sit where they are written.
+    const sourceLines = editor.value.split("\n");
+    const firstLine = step.line || 1;
+    let shownText = sourceLines[firstLine - 1];
+    if (shownText !== undefined && step.endLine) {
+      shownText = sourceLines.slice(firstLine - 1, step.endLine).join("\n");
+    }
+    lineCard.render(step, shownText, {
       animate: isStepping && canAnimate && isCardShown && !state.isPlaying,
       nextStep: tab.trace[tab.curStep + 1],
     });

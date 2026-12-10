@@ -10,6 +10,9 @@ import ast
 LOOP_TYPES = (ast.While, ast.For, ast.AsyncFor)
 # A loop outside these does not belong to the code inside them.
 SCOPE_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+# A statement over more lines than this, such as a long dict literal, shows its first line
+# only: the card would fill up with code that has nothing to work out.
+MAX_STATEMENT_LINES = 12
 
 
 class SourceMap:
@@ -75,6 +78,75 @@ class SourceMap:
 
         encoded = self.lineText(lineNo).encode("utf-8")
         return len(encoded[:byteColumn].decode("utf-8", errors = "ignore"))
+
+    def offsetIn(self, firstLine: int, lineNo: int, column: int) -> int:
+        """
+        Turn a place on a line into a place in the text of a statement that starts on an
+        earlier line: its lines joined with "\\n". On the statement's first line the two agree.
+
+        Parameters:
+            Mandatory:
+                - firstLine (int): The statement's first line.
+                - lineNo (int): The line of the place, firstLine or later.
+                - column (int): Character index on that line.
+        Returns:
+            int: Character index in the statement's text.
+        """
+
+        offset = column
+        for eachLine in range(firstLine, lineNo):
+            offset += len(self.lineText(eachLine)) + 1
+        return offset
+
+    def placeIn(self, node: ast.AST, firstLine: int, lastLine: int) -> tuple[int, int] | None:
+        """
+        Where a node sits in the text of lines firstLine to lastLine joined with "\\n".
+
+        Parameters:
+            Mandatory:
+                - node (ast.AST): An expression.
+                - firstLine (int): The first line shown.
+                - lastLine (int): The last line shown.
+        Returns:
+            tuple[int, int] | None: (start, end), or None when the node is not within them.
+        """
+
+        startLine = getattr(node, "lineno", None)
+        endLine = getattr(node, "end_lineno", None)
+        if startLine is None or endLine is None or startLine < firstLine or endLine > lastLine:
+            return None
+        start = self.offsetIn(firstLine, startLine, self.charColumn(startLine, node.col_offset))
+        end = self.offsetIn(firstLine, endLine, self.charColumn(endLine, node.end_col_offset))
+        return (start, end)
+
+    def headerEnd(self, statement: ast.stmt) -> int:
+        """
+        The last line of the part of a statement that a step works out: all of a simple
+        statement, the header of an if, while, for or with. A def, class, try or match shows
+        its first line only.
+
+        Parameters:
+            Mandatory:
+                - statement (ast.stmt): Any statement.
+        Returns:
+            int: Its last line, or its first one when it is too long to show whole.
+        """
+
+        lastLine = statement.lineno
+        if isinstance(statement, (ast.If, ast.While)):
+            lastLine = statement.test.end_lineno
+        elif isinstance(statement, (ast.For, ast.AsyncFor)):
+            lastLine = statement.iter.end_lineno
+        elif isinstance(statement, (ast.With, ast.AsyncWith)):
+            lastItem = statement.items[-1]
+            lastLine = lastItem.context_expr.end_lineno
+            if lastItem.optional_vars is not None:
+                lastLine = max(lastLine, lastItem.optional_vars.end_lineno)
+        elif not hasattr(statement, "body"):
+            lastLine = statement.end_lineno
+        if lastLine - statement.lineno + 1 > MAX_STATEMENT_LINES:
+            return statement.lineno
+        return lastLine
 
     def spanOnLine(self, node: ast.AST, lineNo: int) -> tuple[int, int] | None:
         """

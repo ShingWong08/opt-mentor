@@ -72,6 +72,8 @@ class Window:
     lineNo: int
     scope: int
     statement: ast.stmt | None
+    # The statement's last line the step shows; lineNo unless it spans lines.
+    lastLine: int = 0
     values: dict[int, Snapshot] = field(default_factory = dict)
     order: list[int] = field(default_factory = list)
     tables: dict[int, Table] = field(default_factory = dict)
@@ -154,11 +156,16 @@ class ValueRecorder:
         )
         # A statement over several lines can start running on a later one, e.g. a dict
         # literal's first key; the step points at the line the statement starts on.
+        window.lastLine = window.lineNo
         if statement is not None and not isinstance(statement, CLAUSE_STATEMENTS):
             firstLine = startOf(statement)[0]
             if firstLine < window.lineNo:
                 window.lineNo = firstLine
                 entry["line"] = firstLine
+            # A statement over several lines is shown whole, its values in place on each line.
+            window.lastLine = max(window.lineNo, self.sourceMap.headerEnd(statement))
+            if window.lastLine > window.lineNo:
+                entry["endLine"] = window.lastLine
         self.windowByFrame[frame] = window
         self.printingWindow = window
         return window
@@ -462,10 +469,33 @@ class ValueRecorder:
             for eachBranch in self.script.sites[eachKey].branchSites:
                 if eachBranch in window.values:
                     continue
-                span = self.script.sites[eachBranch].span
-                if span is not None and span[0] == window.lineNo:
-                    parts.append({"start": span[1], "end": span[2], "skipped": True})
+                place = self.placeOf(window, self.script.sites[eachBranch].span)
+                if place is not None:
+                    parts.append({"start": place[0], "end": place[1], "skipped": True})
         return parts
+
+    def placeOf(self, window: Window, span: tuple[int, int, int, int] | None) -> tuple[int, int] | None:
+        """
+        Where a span sits in the text the step shows: its line, or its statement's lines
+        joined with "\\n" when the statement spans lines.
+
+        Parameters:
+            Mandatory:
+                - window (Window): The step's window.
+                - span (tuple | None): (line, start, end line, end) in characters.
+        Returns:
+            tuple[int, int] | None: (start, end), or None when the span is not in the step.
+        """
+
+        if span is None:
+            return None
+        startLine, start, endLine, end = span
+        if startLine < window.lineNo or endLine > window.lastLine:
+            return None
+        return (
+            self.sourceMap.offsetIn(window.lineNo, startLine, start),
+            self.sourceMap.offsetIn(window.lineNo, endLine, end),
+        )
 
     def valuePart(self, window: Window, siteId: int) -> dict | None:
         """
@@ -481,8 +511,8 @@ class ValueRecorder:
 
         site = self.script.sites[siteId]
         snapshot = window.values[siteId]
-        span = site.span
-        if span is None or span[0] != window.lineNo or snapshot.text is None:
+        place = self.placeOf(window, site.span)
+        if place is None or snapshot.text is None:
             return None
         # print(...) on a line of its own gives None back, which nobody reads.
         if site.isStatement and snapshot.kind == "none":
@@ -490,7 +520,7 @@ class ValueRecorder:
         if snapshot.text == site.source:
             return None
 
-        part = {"start": span[1], "end": span[2], "text": snapshot.text, "kind": snapshot.kind}
+        part = {"start": place[0], "end": place[1], "text": snapshot.text, "kind": snapshot.kind}
         addReadFrom(part, window, site)
         return part
 
@@ -508,14 +538,14 @@ class ValueRecorder:
         """
 
         comprehension = self.script.comprehensions[comprehensionId]
-        span = comprehension.span
-        if not comprehension.isGenerator or span is None or span[0] != window.lineNo:
+        place = self.placeOf(window, comprehension.span)
+        if not comprehension.isGenerator or place is None:
             return None
 
         table = window.tables[comprehensionId]
         return {
-            "start": span[1],
-            "end": span[2],
+            "start": place[0],
+            "end": place[1],
             "text": listText(table.produced, table.producedCount),
             "kind": "obj",
         }
@@ -535,12 +565,12 @@ class ValueRecorder:
         tables = []
         for eachTable in window.tables.values():
             comprehension = eachTable.site
-            span = comprehension.span
-            if eachTable.total == 0 or span is None or span[0] != window.lineNo:
+            place = self.placeOf(window, comprehension.span)
+            if eachTable.total == 0 or place is None:
                 continue
             data = {
-                "start": span[1],
-                "end": span[2],
+                "start": place[0],
+                "end": place[1],
                 "columns": comprehension.columns,
                 "roles": comprehension.roles,
                 "rows": eachTable.rows,
@@ -705,8 +735,9 @@ def snapshotOf(value: object, node: ast.expr, isHolder: bool) -> Snapshot:
         snapshot.container = "mapping"
         snapshot.size = len(value)
 
-    # arr[j] reads better than [5, 3, 8][j], and words.append(w) than [...].append(w).
-    if isHolder:
+    # arr[j] reads better than [5, 3, 8][j], and words.append(w) than [...].append(w); a
+    # string is short enough to show: 'hello'[1].
+    if isHolder and snapshot.kind == "obj":
         return snapshot
     # range(n) would read "range(0, n)" and change the shape of the line.
     if valueType is range:

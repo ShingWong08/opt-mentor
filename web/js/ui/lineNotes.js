@@ -282,11 +282,12 @@ export function buildNote(note, jumpToLine) {
 }
 
 /**
- * The sentence for a call: which line called the function, and what each parameter got.
+ * The sentence for a call: which line called the function, and what each parameter got when
+ * the def line above can't show it in place (a parameter on a line of its own).
  *
  * Parameters:
  *     Mandatory:
- *         - note (object): { name, arguments: [{ name, text }], fromLine }.
+ *         - note (object): { name, arguments: [{ name, text, isPlaced }], fromLine }.
  * Returns:
  *     (string | object)[]: The sentence's pieces.
  */
@@ -297,12 +298,13 @@ function callPieces(note) {
   } else {
     pieces.push(`\`${note.name}\` starts`);
   }
-  for (const [index, eachArgument] of note.arguments.entries()) {
-    let joint = ", ";
-    if (index === 0) {
-      joint = " with ";
+  let joint = " with ";
+  for (const eachArgument of note.arguments) {
+    if (eachArgument.isPlaced) {
+      continue;
     }
     pieces.push(`${joint}\`${eachArgument.name}\` = `, { value: eachArgument.text });
+    joint = ", ";
   }
   pieces.push(".");
   return pieces;

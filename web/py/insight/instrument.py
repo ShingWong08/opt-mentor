@@ -33,7 +33,8 @@ class NoteSite:
 
     node: ast.expr
     scope: int
-    span: tuple[int, int, int] | None
+    # (line, start, end line, end) in characters.
+    span: tuple[int, int, int, int] | None
     source: str
     comprehension: int = -1
     role: str = ""
@@ -55,7 +56,7 @@ class ComprehensionSite:
 
     node: ast.expr
     scope: int
-    span: tuple[int, int, int] | None
+    span: tuple[int, int, int, int] | None
     isGenerator: bool
     isDict: bool
     columns: list[str] = field(default_factory = list)
@@ -238,7 +239,7 @@ class Instrumenter(ast.NodeTransformer):
         span = self.spanOf(node)
         source = ""
         if span is not None:
-            source = self.sourceMap.lineText(span[0])[span[1]:span[2]]
+            source = self.textOfSpan(span)
         self.sites.append(NoteSite(
             node = node,
             scope = self.scope,
@@ -293,18 +294,43 @@ class Instrumenter(ast.NodeTransformer):
 
         return self.siteByNode.get(node, -1)
 
-    def spanOf(self, node: ast.expr) -> tuple[int, int, int] | None:
+    def textOfSpan(self, span: tuple[int, int, int, int]) -> str:
         """
-        Where a value chip goes: the expression's characters on its line, with any brackets
-        that only group it, so (a + b) * 2 turns into 3 * 2 rather than (3) * 2.
+        The source a span covers.
+
+        Parameters:
+            Mandatory:
+                - span (tuple[int, int, int, int]): (line, start, end line, end).
+        Returns:
+            str: Its text, lines joined with "\\n".
+        """
+
+        startLine, start, endLine, end = span
+        if startLine == endLine:
+            return self.sourceMap.lineText(startLine)[start:end]
+        pieces = [self.sourceMap.lineText(startLine)[start:]]
+        for eachLine in range(startLine + 1, endLine):
+            pieces.append(self.sourceMap.lineText(eachLine))
+        pieces.append(self.sourceMap.lineText(endLine)[:end])
+        return "\n".join(pieces)
+
+    def spanOf(self, node: ast.expr) -> tuple[int, int, int, int] | None:
+        """
+        Where a value chip goes: the expression's characters, with any brackets that only
+        group it, so (a + b) * 2 turns into 3 * 2 rather than (3) * 2.
 
         Parameters:
             Mandatory:
                 - node (ast.expr): The expression.
         Returns:
-            tuple[int, int, int] | None: (line, start, end); None when it spans lines.
+            tuple[int, int, int, int] | None: (line, start, end line, end) in characters;
+            None for a node without a position.
         """
 
+        if getattr(node, "end_lineno", None) is None:
+            return None
+        if node.end_lineno != node.lineno:
+            return self.wideSpanOf(node)
         span = self.sourceMap.spanOnLine(node, node.lineno)
         if span is None:
             return None
@@ -327,7 +353,88 @@ class Instrumenter(ast.NodeTransformer):
             start = left
             end = right + 1
 
-        return (lineNo, start, end)
+        return self.widenAcrossLines(node, (lineNo, start, lineNo, end))
+
+    def wideSpanOf(self, node: ast.expr) -> tuple[int, int, int, int]:
+        """
+        The span of an expression over several lines, with the brackets that only group it.
+
+        Parameters:
+            Mandatory:
+                - node (ast.expr): An expression that spans lines.
+        Returns:
+            tuple[int, int, int, int]: (line, start, end line, end) in characters.
+        """
+
+        startLine = node.lineno
+        endLine = node.end_lineno
+        span = (
+            startLine,
+            self.sourceMap.charColumn(startLine, node.col_offset),
+            endLine,
+            self.sourceMap.charColumn(endLine, node.end_col_offset),
+        )
+        return self.widenAcrossLines(node, span)
+
+    def widenAcrossLines(
+        self,
+        node: ast.expr,
+        span: tuple[int, int, int, int],
+    ) -> tuple[int, int, int, int]:
+        """
+        Take in the brackets that only group an expression when they sit on other lines, such
+        as the ones a long return (...) puts around its condition. Brackets around a call's
+        argument belong to the call and stay.
+
+        Parameters:
+            Mandatory:
+                - node (ast.expr): The expression.
+                - span (tuple[int, int, int, int]): Its span so far.
+        Returns:
+            tuple[int, int, int, int]: (line, start, end line, end) in characters.
+        """
+
+        startLine, start, endLine, end = span
+        if isinstance(self.parentByNode.get(node), (ast.Call, ast.GeneratorExp)):
+            return span
+
+        while True:
+            left = self.nextCharacter(startLine, start - 1, -1)
+            right = self.nextCharacter(endLine, end, 1)
+            if left is None or right is None:
+                break
+            if self.sourceMap.lineText(left[0])[left[1]] != "(":
+                break
+            if self.sourceMap.lineText(right[0])[right[1]] != ")":
+                break
+            startLine, start = left
+            endLine, end = right[0], right[1] + 1
+        return (startLine, start, endLine, end)
+
+    def nextCharacter(self, lineNo: int, column: int, direction: int) -> tuple[int, int] | None:
+        """
+        The nearest character that is not a space, from a place on, across line breaks.
+
+        Parameters:
+            Mandatory:
+                - lineNo (int): The line to start on.
+                - column (int): The column to start at; it is looked at too.
+                - direction (int): 1 to look right, -1 to look left.
+        Returns:
+            tuple[int, int] | None: (line, column), or None at the start or end of the script.
+        """
+
+        while 1 <= lineNo <= len(self.sourceMap.lines):
+            text = self.sourceMap.lineText(lineNo)
+            while 0 <= column < len(text):
+                if not text[column].isspace():
+                    return (lineNo, column)
+                column += direction
+            lineNo += direction
+            column = 0
+            if direction < 0:
+                column = len(self.sourceMap.lineText(lineNo)) - 1
+        return None
 
     def ownBracketsOf(self, parent: ast.AST | None) -> tuple[int, int]:
         """
@@ -531,7 +638,8 @@ class Instrumenter(ast.NodeTransformer):
     def markHolder(self, node: ast.expr) -> None:
         """
         Mark a variable read only to reach into it, like arr in arr[j] or words in
-        words.append(w): its name says more there than its whole value would.
+        words.append(w): when it holds a list or an object, its name says more there than its
+        whole value would.
 
         Parameters:
             Mandatory:
@@ -665,7 +773,7 @@ class Instrumenter(ast.NodeTransformer):
         """
         f(x): the arguments, then what the call returned. A plain function name and a method
         name are not values worth a chip; the object a method is called on is, unless it is
-        a variable, whose name reads better: words.append(w).
+        a variable holding a list or an object, whose name reads better: words.append(w).
         """
 
         func = node.func
@@ -817,7 +925,7 @@ class Instrumenter(ast.NodeTransformer):
             return node
         return self.maybeNote(node)
 
-    def comprehensionSpan(self, node: ast.expr, isGenerator: bool) -> tuple[int, int, int] | None:
+    def comprehensionSpan(self, node: ast.expr, isGenerator: bool) -> tuple[int, int, int, int]:
         """
         Where a comprehension's chip goes. A generator that is a call's only argument shares
         the call's brackets, all(x for x in y), so its chip goes inside them.
@@ -827,12 +935,11 @@ class Instrumenter(ast.NodeTransformer):
                 - node (ast.expr): The comprehension.
                 - isGenerator (bool): True for a GeneratorExp.
         Returns:
-            tuple[int, int, int] | None: (line, start, end), or None when it spans lines.
+            tuple[int, int, int, int]: (line, start, end line, end) in characters.
         """
 
-        span = self.sourceMap.spanOnLine(node, node.lineno)
-        if span is None:
-            return None
+        start = self.sourceMap.charColumn(node.lineno, node.col_offset)
+        end = self.sourceMap.charColumn(node.end_lineno, node.end_col_offset)
         parent = self.parentByNode.get(node)
         isShared = (
             isGenerator
@@ -841,8 +948,8 @@ class Instrumenter(ast.NodeTransformer):
             and parent.end_col_offset == node.end_col_offset
         )
         if isShared:
-            return (node.lineno, span[0] + 1, span[1] - 1)
-        return (node.lineno, span[0], span[1])
+            return (node.lineno, start + 1, node.end_lineno, end - 1)
+        return (node.lineno, start, node.end_lineno, end)
 
     def itemMarker(self, markerId: int, names: list[str], target: ast.expr) -> ast.expr:
         """

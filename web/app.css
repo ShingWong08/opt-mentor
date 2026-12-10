@@ -1379,6 +1379,8 @@ html.is-split-resizing * {
 }
 /* A row still to come keeps its place, so nothing below the rows moves while they play. */
 .lc-row.is-pending { visibility: hidden; }
+/* Rows of a statement over several lines are several lines tall, so a rule marks where each starts. */
+.lc-rows.is-multiline .lc-row + .lc-row { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--line); }
 
 .lc-slot { position: relative; display: inline-block; }
 .lc-src, .lc-val { display: inline-block; white-space: pre; }

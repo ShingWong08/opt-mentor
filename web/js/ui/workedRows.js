@@ -45,10 +45,11 @@ function codeText(text) {
  *
  * Parameters:
  *     Mandatory:
- *         - lineText (string): The line as written.
+ *         - lineText (string): The line as written; a statement over several lines comes as
+ *           its lines joined with "\n".
  *         - parts (object[]): { start, end, text, kind } in evaluation order, plus an optional
  *           "fault" part around the failing expression and { start, end, skipped } for code
- *           that never ran.
+ *           that never ran; start and end count characters in lineText.
  *         - augmented (object | undefined): { target, operator, before, value, isLiteral,
  *           after } for an x += y line.
  *         - loop (object | undefined): A for line's { done, targetParts: [{ start, end,
@@ -60,9 +61,9 @@ function codeText(text) {
  *     folds with the parts they hold (none in the first row).
  */
 export function buildWorkedRows(lineText, parts, augmented, loop) {
-  const lead = lineText.length - lineText.trimStart().length;
-  const text = lineText.trimEnd().slice(lead);
-  const roots = buildTree(text, parts, lead);
+  const shown = dedentLines(lineText);
+  const text = shown.text;
+  const roots = buildTree(text, parts, shown.toShown);
 
   let deepest = -1;
   for (const eachRoot of roots) {
@@ -73,13 +74,17 @@ export function buildWorkedRows(lineText, parts, augmented, loop) {
   if (loop && !loop.done && loop.targetParts && loop.targetParts.length > 0) {
     deepest += 1;
     for (const eachPart of loop.targetParts) {
-      roots.push({ ...eachPart, start: eachPart.start - lead, end: eachPart.end - lead,
+      roots.push({ ...eachPart, start: shown.toShown(eachPart.start), end: shown.toShown(eachPart.end),
         kind: "target", children: [], height: deepest });
     }
     roots.sort(compareParts);
   }
 
-  const worked = { element: h("ol", { class: "lc-rows" }), rows: [], slotsByRow: [], partsByRow: [] };
+  let rowsClass = "lc-rows";
+  if (text.includes("\n")) {
+    rowsClass += " is-multiline";
+  }
+  const worked = { element: h("ol", { class: rowsClass }), rows: [], slotsByRow: [], partsByRow: [] };
   // Stage -1 is the line as written; stage n swaps in the parts n layers deep.
   for (let stage = -1; stage <= deepest; stage += 1) {
     const row = { stage, isLast: stage === deepest, slots: [], parts: [] };
@@ -99,6 +104,50 @@ export function buildWorkedRows(lineText, parts, augmented, loop) {
       valueChip(augmented.after, true, `${augmented.target} is now ${augmented.after}`)], [], []);
   }
   return worked;
+}
+
+/**
+ * The line without its indentation, and each later line of a statement over several lines
+ * without the same amount, so the lines keep their shape against the first.
+ *
+ * Parameters:
+ *     Mandatory:
+ *         - lineText (string): One line, or a statement's lines joined with "\n".
+ * Returns:
+ *     { text: string, toShown: function }: The text to show, and a function that turns a
+ *     character index in lineText into one in text.
+ */
+function dedentLines(lineText) {
+  const lines = lineText.split("\n");
+  const lead = lines[0].length - lines[0].trimStart().length;
+  const shownLines = [];
+  // Per line: where it starts in lineText and in text, and how much indentation it lost.
+  const places = [];
+  let offset = 0;
+  let shownOffset = 0;
+  for (const eachLine of lines) {
+    let cut = 0;
+    while (cut < lead && cut < eachLine.length && (eachLine[cut] === " " || eachLine[cut] === "\t")) {
+      cut += 1;
+    }
+    const shownLine = eachLine.slice(cut).trimEnd();
+    places.push({ offset, shownOffset, cut, length: shownLine.length });
+    shownLines.push(shownLine);
+    offset += eachLine.length + 1;
+    shownOffset += shownLine.length + 1;
+  }
+
+  const toShown = (index) => {
+    let place = places[0];
+    for (const eachPlace of places) {
+      if (eachPlace.offset <= index) {
+        place = eachPlace;
+      }
+    }
+    const column = Math.min(Math.max(0, index - place.offset - place.cut), place.length);
+    return place.shownOffset + column;
+  };
+  return { text: shownLines.join("\n"), toShown };
 }
 
 /**
@@ -126,16 +175,16 @@ function addRow(worked, pieces, slots, parts) {
  *     Mandatory:
  *         - text (string): The line without its indentation.
  *         - parts (object[]): The parts, with columns on the full line.
- *         - lead (number): How many columns of indentation were taken off.
+ *         - toShown (function): Turns a column on the full line into one in text.
  * Returns:
  *     object[]: The outermost parts, each { start, end, text, kind, children, height }.
  */
-function buildTree(text, parts, lead) {
+function buildTree(text, parts, toShown) {
   const nodes = [];
   for (const eachPart of parts) {
-    const start = eachPart.start - lead;
-    const end = eachPart.end - lead;
-    if (start < 0 || end > text.length || start >= end) {
+    const start = toShown(eachPart.start);
+    const end = toShown(eachPart.end);
+    if (end > text.length || start >= end) {
       continue;
     }
     nodes.push({ ...eachPart, start, end, children: [], height: 0 });

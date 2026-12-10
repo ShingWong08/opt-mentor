@@ -148,6 +148,38 @@ class ValueBoxTests(unittest.TestCase):
         self.assertEqual(textsOf(stepsOnLine(trace, 2)[0]), ["[3, 1]", "2", "3", "5"])
         self.assertEqual(textsOf(stepsOnLine(trace, 3)[0]), ["5"])
 
+    def testStringIsShownBeforeBrackets(self) -> None:
+        """word[1] and word.upper() show the string itself: 'hello'[1]."""
+
+        step = stepsOnLine(traceOf('word = "hello"\nprint(word[1], word.upper())\n'), 2)[0]
+        self.assertEqual(textsOf(step), ["'hello'", "'e'", "'hello'", "'HELLO'"])
+
+    def testStatementOverSeveralLinesIsWorkedOutWhole(self) -> None:
+        """return ( a < b ) over three lines gets values on every line, then True for all of it."""
+
+        code = "def check(a, b):\n    return (\n        a < b\n    )\ncheck(1, 2)\n"
+        step = stepsOnLine(traceOf(code), 2)[0]
+        self.assertEqual(step["endLine"], 4)
+        spans = []
+        for eachPart in step["parts"]:
+            spans.append((eachPart["start"], eachPart["end"], eachPart["text"]))
+        self.assertEqual(spans[0], (21, 22, "1"))
+        self.assertEqual(spans[-1], (11, 32, "True"))
+
+    def testCallPutsArgumentsOnTheDefLine(self) -> None:
+        """A call step swaps each parameter, default and annotation included, for its value."""
+
+        code = "def area(width: int, height=2):\n    return width * height\narea(3, 4)\n"
+        callStep = None
+        for eachStep in traceOf(code):
+            if eachStep["event"] == "call":
+                callStep = eachStep
+        spans = []
+        for eachPart in callStep["parts"]:
+            spans.append((eachPart["start"], eachPart["end"], eachPart["text"], eachPart["name"]))
+        self.assertEqual(spans, [(9, 19, "3", "width"), (21, 29, "4", "height")])
+        self.assertTrue(callStep["note"]["arguments"][0]["isPlaced"])
+
     def testLoopWindowFollowsCurrentItem(self) -> None:
         """A long loop shows a window of 7 items that keeps the current one in view."""
 
@@ -322,6 +354,12 @@ class ValueBoxTests(unittest.TestCase):
                 "after": "7",
             },
         )
+
+    def testAugmentedItemShowsItsKey(self) -> None:
+        """counts[key] += 1 is spelled out with the key's value: counts['a'] = 0 + 1."""
+
+        step = stepsOnLine(traceOf('counts = {"a": 0}\nkey = "a"\ncounts[key] += 1\n'), 3)[0]
+        self.assertEqual((step["augmented"]["target"], step["augmented"]["before"]), ("counts['a']", "0"))
 
     def testPrintedOutputBelongsToItsLine(self) -> None:
         """What a line prints is kept with that line's step."""
