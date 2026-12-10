@@ -38,16 +38,31 @@ export function withInlineCode(text) {
  */
 export function createErrorDetails(callbacks) {
   /**
-   * Build the why, the try and the jump buttons for one error.
+   * Build the why, the try and the jump buttons for one error. An error an except clause
+   * catches says where the program carries on instead of what to try.
    *
    * Parameters:
    *     Mandatory:
-   *         - step (object): The failing step; Jump to line goes to its line.
+   *         - step (object): The failing step; Jump to line goes to its line, and "caught"
+   *           names the except clause that catches it.
    *         - error (object): { why, hint, origin } from the tracer's error card.
    * Returns:
    *     HTMLElement: The details, shown once the working above has played.
    */
   function render(step, error) {
+    if (step.caught) {
+      return h("div", { class: "lc-details lc-after" },
+        h("p", { class: "lc-why" }, h("b", {}, "Why"), " ", ...withInlineCode(error.why)),
+        h("p", { class: "lc-caught" }, "The ", h("code", { class: "lc-inline" }, "except"),
+          " on ", h("button", {
+            type: "button",
+            class: "lc-line-link",
+            title: `Show line ${step.caught.line} in the editor`,
+            onclick: () => callbacks.jumpToLine(step.caught.line),
+          }, `line ${step.caught.line}`),
+          " catches it, so the program carries on there."));
+    }
+
     const body = h("div", { class: "lc-details lc-after", role: "alert" });
     body.append(h("p", { class: "lc-why" }, h("b", {}, "Why"), " ", ...withInlineCode(error.why)));
     if (error.hint) {

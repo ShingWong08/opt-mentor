@@ -4,10 +4,19 @@ types qualify: reading, comparing or printing them never runs the user's own cod
 user class can hook ==, repr() or even attribute access.
 """
 
+import io
 import reprlib
+import types
 
 # Stands for a value the evaluator could not or would not compute.
 UNKNOWN = object()
+# What to call values that are not data, by their exact type; each has a __name__.
+OBJECT_LABELS = {
+    types.FunctionType: "function",
+    types.BuiltinFunctionType: "function",
+    types.MethodType: "method",
+    types.GeneratorType: "generator",
+}
 
 # Built-in types whose operations are pure as long as everything inside them is too.
 SAFE_TYPES = frozenset({
@@ -39,7 +48,9 @@ SHORT_REPR.maxset = 5
 SHORT_REPR.maxfrozenset = 5
 SHORT_REPR.maxdict = 4
 SHORT_REPR.maxstring = 26
-SHORT_REPR.maxother = 26
+# Other types (floats, dict views) keep their start; shortRepr cuts the end to fit a chip,
+# where reprlib would cut out the middle.
+SHORT_REPR.maxother = 200
 
 
 def isShallowSafe(value: object) -> bool:
@@ -103,7 +114,10 @@ def shortRepr(value: object) -> str | None:
 
     if not isDeepSafe(value):
         if isShallowSafe(value) and isinstance(value, CONTAINER_TYPES):
-            return f"{type(value).__name__} ({len(value)} items)"
+            noun = "items"
+            if len(value) == 1:
+                noun = "item"
+            return f"{type(value).__name__} ({len(value)} {noun})"
         return None
     if type(value) is int and value.bit_length() > MAX_INT_BITS:
         return f"int ({int(value.bit_length() * DIGITS_PER_BIT) + 1} digits)"
@@ -116,6 +130,32 @@ def shortRepr(value: object) -> str | None:
     if len(text) > MAX_REPR_CHARS:
         return text[:MAX_REPR_CHARS - 1] + "…"
     return text
+
+
+def describeObject(value: object) -> str:
+    """
+    A plain name for a value that is not data, such as a function a call returned.
+
+    Parameters:
+        Mandatory:
+            - value (object): A value shortRepr gave no text for.
+    Returns:
+        str: e.g. "function area", "generator countdown", "generator" for a generator
+        expression, "class Point", "file", "Point object".
+    """
+
+    valueType = type(value)
+    label = OBJECT_LABELS.get(valueType)
+    if label is not None:
+        # A lambda or generator expression is named "<lambda>" or "<genexpr>".
+        if value.__name__.startswith("<"):
+            return label
+        return f"{label} {value.__name__}"
+    if isinstance(value, type):
+        return f"class {value.__name__}"
+    if isinstance(value, io.IOBase):
+        return "file"
+    return f"{valueType.__name__} object"
 
 
 def valueKind(value: object) -> str:

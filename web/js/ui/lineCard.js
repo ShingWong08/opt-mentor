@@ -1,9 +1,13 @@
 // The card in the Steps view: the line about to run, worked out row by row into the values
-// Python gets. A for line shows the item it picked, an if or while which way it went, and a
-// failing line boxes the part that failed, then says why and what to try.
+// Python gets. Under the rows: the rounds of a comprehension or of all() and any(), the item a
+// for line picked, which way an if or while went, what the line printed, and what a def, call
+// or return did. A failing line boxes the part that failed, then says why and what to try.
 
 import { h, clear, icon } from "../dom.js";
 import { createErrorDetails } from "./errorDetails.js";
+import {
+  buildNextCallCaption, buildNote, buildPrinted, buildRoundTables, buildSkipCaption,
+} from "./lineNotes.js";
 import { buildBranchCaption, buildLoopView } from "./loopStrip.js";
 import { buildWorkedRows, playRows, shouldPlay } from "./workedRows.js";
 
@@ -24,9 +28,9 @@ const NAME_PATTERN = /^[\p{L}_][\p{L}\p{N}_]*$/u;
  *           variables they come from can light up; clearReads comes before each playing.
  * Returns:
  *     { render(step, lineText, options), replay(), clear() }: render draws the card for a step,
- *     and options.animate plays the working (pass it when the user steps, not when the trace
- *     refreshes while typing); replay plays the card shown again from its first row; clear
- *     empties the card.
+ *     options.animate plays the working (pass it when the user steps, not when the trace
+ *     refreshes while typing) and options.nextStep lets it point ahead into a call; replay
+ *     plays the card shown again from its first row; clear empties the card.
  */
 export function createLineCard(host, callbacks) {
   const details = createErrorDetails(callbacks);
@@ -59,7 +63,8 @@ export function createLineCard(host, callbacks) {
    *     Mandatory:
    *         - step (object): The trace step, with its line, parts, loop, branch and error.
    *         - lineText (string | undefined): The source of the step's line.
-   *         - options (object): { animate } plays the working row by row when true.
+   *         - options (object): { animate, nextStep }: animate plays the working row by row
+   *           when true; nextStep is the step after this one, undefined at the last.
    */
   function render(step, lineText, options) {
     empty();
@@ -72,18 +77,29 @@ export function createLineCard(host, callbacks) {
     if (error && error.span) {
       parts.push({ start: error.span[0], end: error.span[1], text: error.type, kind: "fault" });
     }
-    const worked = buildWorkedRows(lineText, parts);
+    const worked = buildWorkedRows(lineText, parts, step.augmented, step.loop);
 
     let titleText = `Line ${step.line}`;
     let cardClass = "lc-card";
     if (error) {
       const name = ERROR_TITLES[error.type] || error.type;
       titleText = `${name} on line ${step.line}`;
-      cardClass += " is-error";
+      // An error an except clause catches is part of the plan, not a failure.
+      if (step.caught) {
+        cardClass += " is-caught";
+      } else {
+        cardClass += " is-error";
+      }
     }
     const header = h("div", { class: "lc-head" }, h("span", { class: "lc-title" }, titleText));
     const card = h("div", { class: cardClass }, header, worked.element,
-      buildLoopView(step.loop), buildBranchCaption(step.branch));
+      buildRoundTables(step.tables, lineText),
+      buildLoopView(step.loop),
+      buildBranchCaption(step.branch),
+      buildSkipCaption(step.parts),
+      buildPrinted(step.printed),
+      buildNote(step.note, callbacks.jumpToLine),
+      buildNextCallCaption(step, options.nextStep));
     if (error) {
       card.append(details.render(step, error));
     }

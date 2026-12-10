@@ -1,6 +1,6 @@
 """
 Explainers for errors where something was looked up and not found: IndexError, KeyError,
-NameError, AttributeError. Each returns {"why": ..., "hint": ...}.
+NameError, AttributeError, FileNotFoundError. Each returns {"why": ..., "hint": ...}.
 """
 
 import ast
@@ -49,6 +49,29 @@ def explainIndexError(context: ErrorContext) -> dict:
             f"`{indexText}` is {index}."
         ),
         "hint": f"Positions start at 0: the last item is at position {size - 1}, not {size}.",
+    }
+
+
+def explainFileNotFoundError(context: ErrorContext) -> dict:
+    """
+    Name the file that is not there, and how to make it.
+
+    Parameters:
+        Mandatory:
+            - context (ErrorContext): The failing expression and frame.
+    Returns:
+        dict: {"why", "hint"}.
+    """
+
+    name = getattr(context.excValue, "filename", None)
+    if not isinstance(name, str):
+        return {
+            "why": "The file isn't there.",
+            "hint": "Check the file's name, or create it first by opening it with 'w'.",
+        }
+    return {
+        "why": f"There is no file called `{name}` where the program runs.",
+        "hint": f"Check the name, or create the file first, e.g. with `open({name!r}, 'w')`.",
     }
 
 

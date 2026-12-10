@@ -1,6 +1,8 @@
 // A line worked out the way a teacher does it on the board: each row is the line again with
 // one more layer of parts swapped for the values Python gets, innermost first, until only the
-// result is left.
+// result is left. Code that never ran (the right side of an `and` that is already False) is
+// dimmed, x += y ends with x = old + y, then x = new, and a for line ends with the item it
+// picked in place of its loop variables.
 //   if arr[j] > arr[j + 1]:
 //   if arr[2] > arr[2 + 1]:
 //   if 22 > arr[3]:
@@ -38,19 +40,26 @@ function codeText(text) {
 }
 
 /**
- * Build the rows for a line: the line as written, then one row per layer of parts.
+ * Build the rows for a line: the line as written, then one row per layer of parts, then for
+ * x += y the two rows that spell it out.
  *
  * Parameters:
  *     Mandatory:
  *         - lineText (string): The line as written.
  *         - parts (object[]): { start, end, text, kind } in evaluation order, plus an optional
- *           "fault" part around the failing expression.
+ *           "fault" part around the failing expression and { start, end, skipped } for code
+ *           that never ran.
+ *         - augmented (object | undefined): { target, operator, before, value, isLiteral,
+ *           after } for an x += y line.
+ *         - loop (object | undefined): A for line's { done, targetParts: [{ start, end,
+ *           text, name }] }; a round that picked an item ends with a row where the item
+ *           stands in place of the loop variables: for (0, 'apple') in ...
  * Returns:
  *     { element: HTMLElement, rows: HTMLElement[], slotsByRow: HTMLElement[][],
  *     partsByRow: object[][] }: The list of rows, the rows in order, and the slots each row
  *     folds with the parts they hold (none in the first row).
  */
-export function buildWorkedRows(lineText, parts) {
+export function buildWorkedRows(lineText, parts, augmented, loop) {
   const lead = lineText.length - lineText.trimStart().length;
   const text = lineText.trimEnd().slice(lead);
   const roots = buildTree(text, parts, lead);
@@ -60,20 +69,54 @@ export function buildWorkedRows(lineText, parts) {
     deepest = Math.max(deepest, eachRoot.height);
   }
 
-  const element = h("ol", { class: "lc-rows" });
-  const rows = [];
-  const slotsByRow = [];
-  const partsByRow = [];
+  // The item goes into the loop variables once what the loop goes through is worked out.
+  if (loop && !loop.done && loop.targetParts && loop.targetParts.length > 0) {
+    deepest += 1;
+    for (const eachPart of loop.targetParts) {
+      roots.push({ ...eachPart, start: eachPart.start - lead, end: eachPart.end - lead,
+        kind: "target", children: [], height: deepest });
+    }
+    roots.sort(compareParts);
+  }
+
+  const worked = { element: h("ol", { class: "lc-rows" }), rows: [], slotsByRow: [], partsByRow: [] };
   // Stage -1 is the line as written; stage n swaps in the parts n layers deep.
   for (let stage = -1; stage <= deepest; stage += 1) {
     const row = { stage, isLast: stage === deepest, slots: [], parts: [] };
-    const rowElement = h("li", { class: "lc-row" }, ...renderStretch(text, roots, 0, text.length, row));
-    element.append(rowElement);
-    rows.push(rowElement);
-    slotsByRow.push(row.slots);
-    partsByRow.push(row.parts);
+    addRow(worked, renderStretch(text, roots, 0, text.length, row), row.slots, row.parts);
   }
-  return { element, rows, slotsByRow, partsByRow };
+
+  if (augmented) {
+    let operand = codeText(augmented.value);
+    if (!augmented.isLiteral) {
+      operand = valueChip(augmented.value, false, augmented.value);
+    }
+    // The target's old value is read from the variable, so it lights up below.
+    addRow(worked, [codeText(`${augmented.target} = `),
+      valueChip(augmented.before, true, `${augmented.target} was ${augmented.before}`),
+      codeText(` ${augmented.operator} `), operand], [], [{ name: augmented.target }]);
+    addRow(worked, [codeText(`${augmented.target} = `),
+      valueChip(augmented.after, true, `${augmented.target} is now ${augmented.after}`)], [], []);
+  }
+  return worked;
+}
+
+/**
+ * Add a row to the rows being built.
+ *
+ * Parameters:
+ *     Mandatory:
+ *         - worked (object): { element, rows, slotsByRow, partsByRow } being built.
+ *         - pieces (Node[]): The row's code text, values and slots.
+ *         - slots (HTMLElement[]): The slots the row folds.
+ *         - parts (object[]): The parts it works out, for the variables to light up.
+ */
+function addRow(worked, pieces, slots, parts) {
+  const rowElement = h("li", { class: "lc-row" }, ...pieces);
+  worked.element.append(rowElement);
+  worked.rows.push(rowElement);
+  worked.slotsByRow.push(slots);
+  worked.partsByRow.push(parts);
 }
 
 /**
@@ -152,7 +195,8 @@ function compareParts(first, second) {
 
 /**
  * Which row swaps a part for its value: 0 when nothing inside it has a value, one more than its
- * deepest inner part otherwise. The failing part is a box, not a value, so it takes no row.
+ * deepest inner part otherwise. The failing part is a box and a skipped part a dimmed stretch,
+ * not values, so they take no row.
  *
  * Parameters:
  *     Mandatory:
@@ -166,7 +210,7 @@ function measureHeight(node) {
     deepest = Math.max(deepest, measureHeight(eachChild));
   }
   node.height = deepest + 1;
-  if (node.kind === "fault") {
+  if (node.kind === "fault" || node.skipped) {
     node.height = deepest;
   }
   return node.height;
@@ -204,7 +248,8 @@ function renderStretch(text, nodes, from, to, row) {
 /**
  * A part as one row shows it: its value when an earlier row worked it out, a slot that folds
  * into its value when this row does, and still code when a later row will. The failing part is
- * boxed in the last row only, once everything inside it is worked out.
+ * boxed in the last row only, once everything inside it is worked out; code that never ran is
+ * dimmed in every row after the line as written.
  *
  * Parameters:
  *     Mandatory:
@@ -216,9 +261,17 @@ function renderStretch(text, nodes, from, to, row) {
  *     HTMLElement: The part's piece of the row.
  */
 function renderPart(text, node, row) {
+  const source = text.slice(node.start, node.end);
+  if (node.skipped) {
+    if (row.stage < 0) {
+      return codeText(source);
+    }
+    return h("span", { class: "lc-skip", title: `${source} didn't run` }, codeText(source));
+  }
+
   const isFault = node.kind === "fault";
   if (!isFault && node.height < row.stage) {
-    return valueChip(text, node, false);
+    return valueChip(node.text, false, `${source} is ${node.text}`);
   }
 
   const inner = renderStretch(text, node.children, node.start, node.end, row);
@@ -230,7 +283,7 @@ function renderPart(text, node, row) {
   }
 
   const slot = h("span", { class: "lc-slot" },
-    h("span", { class: "lc-src" }, ...inner), valueChip(text, node, true));
+    h("span", { class: "lc-src" }, ...inner), valueChip(node.text, true, `${source} is ${node.text}`));
   row.slots.push(slot);
   row.parts.push(node);
   return slot;
@@ -241,19 +294,18 @@ function renderPart(text, node, row) {
  *
  * Parameters:
  *     Mandatory:
- *         - text (string): The line without its indentation.
- *         - node (object): The part the value belongs to.
+ *         - valueText (string): The value as Python prints it.
  *         - isNew (boolean): This row works it out, so it is tinted for the eye to follow.
+ *         - title (string): What the value stands for, e.g. "n % d is 1".
  * Returns:
- *     HTMLElement: The value; its title names the code it stands for.
+ *     HTMLElement: The value.
  */
-function valueChip(text, node, isNew) {
+function valueChip(valueText, isNew, title) {
   let chipClass = "lc-val";
   if (isNew) {
     chipClass += " is-new";
   }
-  return h("span", { class: chipClass, title: `${text.slice(node.start, node.end)} is ${node.text}` },
-    codeText(node.text));
+  return h("span", { class: chipClass, title }, codeText(valueText));
 }
 
 /**

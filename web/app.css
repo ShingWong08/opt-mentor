@@ -1443,6 +1443,55 @@ html.is-split-resizing * {
 .lc-hint b { color: var(--accent); }
 .lc-inline { padding: 1px 5px; border-radius: 4px; background: var(--surface-2); font-family: var(--font-code); font-size: 0.8125rem; }
 .lc-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+/* An error an except clause catches is the plan working: the failing part keeps its ring, the
+   card stays calm. */
+.lc-card.is-caught .lc-title { color: var(--ink-2); }
+.lc-card.is-caught .lc-details b { color: var(--ink-2); }
+
+/* Code that never ran, such as the right side of an `and` that is already False. */
+.lc-skip { opacity: 0.45; text-decoration: line-through; text-decoration-thickness: 1px; }
+
+/* Values inside sentences sit in the same wells as on the rows. */
+.lc-caption .lc-val { font-family: var(--font-code); font-size: 0.8125rem; line-height: 1.45; }
+.lc-line-link {
+  padding: 0; border: 0; background: none; color: var(--accent); font: inherit; cursor: pointer;
+  text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px;
+}
+.lc-line-link:hover { text-decoration-thickness: 2px; }
+
+/* The rounds of a comprehension, or of all() and any(): one row per round, the loop variables
+   first, then each condition, then the value the round made. The round where all() or any()
+   made up its mind is tinted; rounds a condition dropped are dimmed. */
+/* A wide table scrolls on its own, like the rows; the cells' padding lines the first column
+   up with the code above. */
+.lc-rounds { margin: 10px 0 0 -8px; overflow-x: auto; }
+.lc-table {
+  border-collapse: separate; border-spacing: 0;
+  font: 400 0.8125rem/1.45 var(--font-code); font-variant-ligatures: none; color: var(--ink);
+}
+.lc-table th, .lc-table td { padding: 3px 8px; text-align: left; white-space: pre; }
+.lc-table :is(th, td) + :is(th, td) { padding-left: 16px; }
+.lc-table th { padding-bottom: 5px; border-bottom: 1px solid var(--line); color: var(--ink-3); font-weight: 400; }
+.lc-table td.is-empty { color: var(--ink-3); }
+.lc-table tr.is-dropped td { opacity: 0.5; }
+.lc-table tr.is-stop td { background: var(--accent-soft); }
+.lc-table tr.is-stop td:first-child { border-radius: 6px 0 0 6px; }
+.lc-table tr.is-stop td:last-child { border-radius: 0 6px 6px 0; }
+.lc-table .lc-round-gap td { padding-block: 2px; color: var(--ink-3); font: 400 0.75rem/1.5 var(--font-ui); }
+.lc-more {
+  padding: 2px 0; border: 0; background: none; color: var(--accent); font: inherit; cursor: pointer;
+}
+.lc-more:hover { text-decoration: underline; text-underline-offset: 2px; }
+.lc-rounds .lc-caption { margin: 4px 0 0 8px; }
+
+/* What the line printed, as the Output tab shows it. */
+.lc-printed { display: flex; align-items: baseline; gap: 10px; margin-top: 8px; }
+.lc-printed-label { flex: none; color: var(--ink-3); font: 500 0.75rem/1.5 var(--font-ui); }
+.lc-printed-text {
+  min-width: 0; max-height: 9em; margin: 0; padding: 1px 0 1px 10px; overflow: auto;
+  border-left: 2px solid var(--line-strong); color: var(--ink);
+  font: 400 0.8125rem/1.5 var(--font-code); white-space: pre-wrap; overflow-wrap: anywhere;
+}
 
 @keyframes lc-src-out {
   from { visibility: visible; opacity: 1; transform: none; }

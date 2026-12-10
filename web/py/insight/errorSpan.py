@@ -4,6 +4,7 @@ instruction a frame stopped on points at the exact expression, e.g. nums[i] in t
 """
 
 import ast
+import dis
 from itertools import islice
 import types
 
@@ -11,6 +12,8 @@ from .sourceMap import SourceMap
 
 # Bytes per bytecode code unit; co_positions() has one entry per unit.
 CODE_UNIT_BYTES = 2
+# The instruction a raise statement (or a failing assert) stops on.
+RAISE_OPERATION = "RAISE_VARARGS"
 
 
 def findFailingPart(
@@ -96,3 +99,28 @@ def findOrigin(
             origin = (cursorFrame.f_code.co_name, cursor.tb_lineno)
         cursor = cursor.tb_next
     return origin
+
+
+def isRaisedOnPurpose(traceback: types.TracebackType | None) -> bool:
+    """
+    Whether an error came from a raise statement in the user's script, rather than from Python
+    itself, as 1 / 0 does.
+
+    Parameters:
+        Mandatory:
+            - traceback (TracebackType | None): The exception's traceback.
+    Returns:
+        bool: True when the deepest frame it went through is the script's and stopped on a raise.
+    """
+
+    if traceback is None:
+        return False
+    deepest = traceback
+    while deepest.tb_next is not None:
+        deepest = deepest.tb_next
+
+    code = deepest.tb_frame.f_code
+    offset = deepest.tb_lasti
+    if code.co_filename != "<main>" or offset < 0 or offset >= len(code.co_code):
+        return False
+    return dis.opname[code.co_code[offset]] == RAISE_OPERATION

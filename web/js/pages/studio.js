@@ -1610,7 +1610,8 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
       prevStep = tab.trace[tab.curStep - 1];
     }
 
-    if (ERROR_EVENTS.has(step.event) && step.line) {
+    // An error an except clause catches is marked like any step, the way its card stays calm.
+    if (ERROR_EVENTS.has(step.event) && step.line && !step.caught) {
       editor.setErrorLine(step.line);
       editor.setStepLines(null, null);
     } else {
@@ -1632,6 +1633,7 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
     const isCardShown = state.rightTab === "steps";
     lineCard.render(step, editor.value.split("\n")[(step.line || 1) - 1], {
       animate: isStepping && canAnimate && isCardShown && !state.isPlaying,
+      nextStep: tab.trace[tab.curStep + 1],
     });
     renderStepAlerts(step);
 

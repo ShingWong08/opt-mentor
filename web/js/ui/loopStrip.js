@@ -27,15 +27,13 @@ export function buildLoopView(loop) {
     view.append(buildStrip(loop));
   }
 
-  // The rows above already show what the loop goes through, worked out to numbers, so the
-  // sentences don't name it again.
+  // The rows above already put the values into the line, item included; only where the loop
+  // goes next is left to say, as under a while.
   let sentence = "";
   if (loop.done && loop.count === 0) {
     sentence = "There are no items, so the loop body doesn't run.";
   } else if (loop.done) {
     sentence = "Every item has been used, so the loop ends.";
-  } else if (!loop.items && loop.value) {
-    sentence = `\`${loop.name}\` is \`${loop.value}\` (item ${loop.count}).`;
   }
   if (sentence) {
     view.append(h("p", { class: "lc-caption lc-after" }, ...withInlineCode(sentence)));

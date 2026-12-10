@@ -8,6 +8,7 @@ in-browser Pyodide Web Worker. Uses only the Python standard library.
 import bdb
 from collections import defaultdict
 from collections.abc import Callable
+import dis
 import inspect
 import io
 import json
@@ -33,6 +34,18 @@ MAX_EXECUTED_STEPS = 1000
 MAX_ALLOWED_STEPS = 2000
 # Significant decimal digits for rendered float values.
 FLOAT_PRECISION = 4
+# Floats this close to 0 would round to 0.0, and floats this large would print every digit;
+# both keep FLOAT_PRECISION significant digits instead, e.g. 6.626e-34.
+SMALL_FLOAT_LIMIT = 0.01
+LARGE_FLOAT_LIMIT = 1e16
+# Frames of these run inside one line (a generator expression, a lambda); they get no steps of
+# their own, and the line that holds them shows what they computed.
+HIDDEN_CODE_NAMES = frozenset({"<genexpr>", "<lambda>", "<listcomp>", "<setcomp>", "<dictcomp>"})
+# Events allowed inside hidden frames and comprehension rounds per allowed step, so an endless
+# generator still stops.
+HIDDEN_STEPS_PER_STEP = 50
+# Bytecode operations that end a loop over a generator by catching its StopIteration.
+LOOP_END_OPERATIONS = frozenset({"FOR_ITER", "SEND", "END_SEND", "END_FOR"})
 # Largest integer exactly representable in JavaScript IEEE-754 doubles.
 JS_MAX_SAFE_INT = 2**53 - 1
 # Leading digits kept when truncating integers beyond JS_MAX_SAFE_INT.
@@ -138,10 +151,12 @@ def encodePrimitive(value: object) -> object:
         if math.isnan(value):
             return ["SPECIAL_FLOAT", "NaN"]
 
-        if value == int(value):
-            return ["SPECIAL_FLOAT", f"{value:.1f}"]
+        if value == 0 or SMALL_FLOAT_LIMIT <= abs(value) < LARGE_FLOAT_LIMIT:
+            if value == int(value):
+                return ["SPECIAL_FLOAT", f"{value:.1f}"]
+            return round(value, FLOAT_PRECISION)
 
-        return round(value, FLOAT_PRECISION)
+        return ["SPECIAL_FLOAT", f"{value:.{FLOAT_PRECISION}g}"]
 
     if valueType is int and abs(value) > JS_MAX_SAFE_INT:
         return ["SPECIAL_FLOAT", truncateBigInt(value)]
@@ -619,6 +634,10 @@ class ExecutionTracer(bdb.Bdb):
         self.lastExceptionKey: tuple | None = None
         self.hiddenVarNames: set[str] = set()
         self.insight = None
+        # Events spent in hidden frames and comprehension rounds, which record no step.
+        self.hiddenSteps = 0
+        # Set while input() unwinds the stack to pause; those returns are not real.
+        self.isPausing = False
 
     def _getFrameId(
         self,
@@ -677,11 +696,110 @@ class ExecutionTracer(bdb.Bdb):
 
         return frame.f_code.co_filename == "<main>"
 
+    def _isHiddenFrame(
+        self,
+        frame: types.FrameType,
+    ) -> bool:
+        """
+        Return True for a frame that runs inside one line, such as a generator expression.
+
+        Parameters:
+            Mandatory:
+                - frame (FrameType): Python execution frame.
+        Returns:
+            bool: True when its steps and its place on the stack are not shown.
+        """
+
+        return frame.f_code.co_name in HIDDEN_CODE_NAMES
+
+    def _stopAtLimit(
+        self,
+        frame: types.FrameType,
+    ) -> None:
+        """
+        Record the step-limit entry and stop the run.
+
+        Parameters:
+            Mandatory:
+                - frame (FrameType): The frame running when the limit hit.
+        Raises:
+            StepLimitError: Always.
+        """
+
+        self.done = True
+        limitEntry = {
+            "event": "instruction_limit_reached",
+            "line": frame.f_lineno,
+            "func_name": frame.f_code.co_name,
+            "globals": {},
+            "ordered_globals": [],
+            "stack_to_render": [],
+            "heap": {},
+            "stdout": self.stdoutBuffer.getvalue(),
+            "exception_msg": (
+                f"Stopped after {self.maxSteps} steps to prevent an infinite loop."
+            ),
+        }
+        if self.insight is not None:
+            self.insight.annotateLimit(limitEntry, frame, self.maxSteps)
+        self.trace.append(limitEntry)
+        raise StepLimitError()
+
+    def _spendHiddenStep(
+        self,
+        frame: types.FrameType,
+    ) -> None:
+        """
+        Count an event that records no step, so an endless generator still hits the limit.
+
+        Parameters:
+            Mandatory:
+                - frame (FrameType): The frame of the event.
+        Raises:
+            StepLimitError: When the hidden budget is used up.
+        """
+
+        if self.done:
+            return
+        self.hiddenSteps += 1
+        if self.hiddenSteps > self.maxSteps * HIDDEN_STEPS_PER_STEP:
+            self._stopAtLimit(frame)
+
+    def dispatch_call(
+        self,
+        frame: types.FrameType,
+        arg: object,
+    ) -> Callable | None:
+        """
+        Trace only the script's own frames. Library code gets no line events, which keeps
+        tracing quick; a generator expression or lambda is counted but not stepped through.
+
+        Parameters:
+            Mandatory:
+                - frame (FrameType): The frame being entered.
+                - arg (object): Unused bdb argument.
+        Returns:
+            Callable | None: The local trace function, or None to leave the frame untraced.
+        """
+
+        if self.botframe is None:
+            return super().dispatch_call(frame, arg)
+        if not self._isUserFrame(frame):
+            return None
+        if self._isHiddenFrame(frame):
+            self._spendHiddenStep(frame)
+            if self.insight is not None:
+                self.insight.noteHiddenCall(frame)
+            return None
+        return super().dispatch_call(frame, arg)
+
     def _recordEvent(
         self,
         eventType: str,
         frame: types.FrameType,
+
         exceptionInfo: tuple | None = None,
+        returnValue: object = None,
     ) -> None:
         """
         Capture a full snapshot of globals, stack frames, heap, and stdout.
@@ -692,37 +810,22 @@ class ExecutionTracer(bdb.Bdb):
                 - frame (FrameType): Current execution frame.
             Optional:
                 - exceptionInfo (tuple | None): (excType, excValue, excTb) on exception.
+                - returnValue (object): What a returning frame gives back.
             Default:
                 - exceptionInfo: None
+                - returnValue: None
         """
 
         if self.done:
             return
 
         if len(self.trace) >= self.maxSteps:
-            self.done = True
-            limitEntry = {
-                "event": "instruction_limit_reached",
-                "line": frame.f_lineno,
-                "func_name": frame.f_code.co_name,
-                "globals": {},
-                "ordered_globals": [],
-                "stack_to_render": [],
-                "heap": {},
-                "stdout": self.stdoutBuffer.getvalue(),
-                "exception_msg": (
-                    f"Stopped after {self.maxSteps} steps to prevent an infinite loop."
-                ),
-            }
-            if self.insight is not None:
-                self.insight.annotateLimit(limitEntry, frame, self.maxSteps)
-            self.trace.append(limitEntry)
-            raise StepLimitError()
+            self._stopAtLimit(frame)
 
         userFrames: list[types.FrameType] = []
         cursor: types.FrameType | None = frame
         while cursor is not None:
-            if self._isUserFrame(cursor):
+            if self._isUserFrame(cursor) and not self._isHiddenFrame(cursor):
                 userFrames.append(cursor)
             cursor = cursor.f_back
         userFrames.reverse()
@@ -821,9 +924,10 @@ class ExecutionTracer(bdb.Bdb):
         if self.insight is not None:
             if eventType == "step_line":
                 self.insight.annotate(entry, frame)
-            if eventType == "return":
-                # A loop that ends the function or script ends with this event, not a line.
-                self.insight.finishPrevious(frame)
+            elif eventType == "call":
+                self.insight.annotateCall(entry, frame)
+            elif eventType == "return":
+                self.insight.annotateReturn(entry, frame, returnValue)
             if exceptionInfo is not None:
                 self.insight.annotateError(entry, frame, exceptionInfo)
 
@@ -879,6 +983,9 @@ class ExecutionTracer(bdb.Bdb):
         if frame.f_code.co_name == "<module>":
             return
 
+        # A generator that carries on no longer holds the value it last yielded.
+        if "__return__" in frame.f_locals:
+            del frame.f_locals["__return__"]
         self._registerLocalFunctions(frame)
         self._recordEvent("call", frame)
 
@@ -894,7 +1001,12 @@ class ExecutionTracer(bdb.Bdb):
                 - frame (FrameType): Frame positioned at the line about to execute.
         """
 
-        if not self._isUserFrame(frame):
+        # bdb traces a caller again when a call returns, generator expressions included.
+        if not self._isUserFrame(frame) or self._isHiddenFrame(frame):
+            return
+        # Another round of a list comprehension, or the next line of one statement.
+        if self.insight is not None and self.insight.continuesLine(frame):
+            self._spendHiddenStep(frame)
             return
 
         self._registerLocalFunctions(frame)
@@ -914,14 +1026,14 @@ class ExecutionTracer(bdb.Bdb):
                 - returnValue (object): Value returned by the function.
         """
 
-        if not self._isUserFrame(frame):
+        if not self._isUserFrame(frame) or self._isHiddenFrame(frame) or self.isPausing:
             return
 
         self._registerLocalFunctions(frame, extraValue = returnValue)
         if frame.f_code.co_name != "<module>":
             frame.f_locals["__return__"] = returnValue
 
-        self._recordEvent("return", frame)
+        self._recordEvent("return", frame, returnValue = returnValue)
 
     def user_exception(
         self,
@@ -937,12 +1049,18 @@ class ExecutionTracer(bdb.Bdb):
                 - excInfo (tuple): (excType, excValue, excTraceback) tuple.
         """
 
-        if not self._isUserFrame(frame):
+        # An error in a generator expression reaches the line that holds it, and shows there.
+        if not self._isUserFrame(frame) or self._isHiddenFrame(frame):
             return
 
         excType = excInfo[0]
-        if excType in (NeedInputError, StepLimitError, bdb.BdbQuit):
+        if excType in (NeedInputError, StepLimitError, bdb.BdbQuit, GeneratorExit):
             return
+        # A for loop or yield from ending on an exhausted generator, not an error.
+        if excType is StopIteration and frame.f_lasti >= 0:
+            operation = dis.opname[frame.f_code.co_code[frame.f_lasti]]
+            if operation in LOOP_END_OPERATIONS:
+                return
 
         excKey = (frame.f_lineno, excType, str(excInfo[1]))
         if excKey == self.lastExceptionKey:
@@ -996,6 +1114,10 @@ class ExecutionTracer(bdb.Bdb):
 
         if LineInsight is not None:
             self.insight = LineInsight(code)
+            # The same script, noting each value as it runs; the plain one if that failed.
+            tracedCode = self.insight.compileScript()
+            if tracedCode is not None:
+                compiled = tracedCode
 
         def customInput(prompt: object = "") -> str:
             """
@@ -1014,6 +1136,7 @@ class ExecutionTracer(bdb.Bdb):
 
             promptStr = str(prompt)
             if not self.rawInputQueue:
+                self.isPausing = True
                 raise NeedInputError(promptStr)
 
             if promptStr:
@@ -1027,6 +1150,8 @@ class ExecutionTracer(bdb.Bdb):
         else:
             userBuiltins = dict(__builtins__)
         userBuiltins["input"] = customInput
+        if self.insight is not None:
+            userBuiltins.update(self.insight.builtins())
         userGlobals: dict[str, object] = {
             "__name__": "__main__",
             "__builtins__": userBuiltins,
@@ -1037,6 +1162,8 @@ class ExecutionTracer(bdb.Bdb):
         try:
             self.run(compiled, userGlobals, userGlobals)
         except NeedInputError as needInput:
+            if self.insight is not None:
+                self.insight.finishAll()
             self._appendInputPause(needInput.prompt, userGlobals)
         except StepLimitError:
             pass
@@ -1063,6 +1190,8 @@ class ExecutionTracer(bdb.Bdb):
         finally:
             sys.stdout = previousStdout
 
+        if self.insight is not None:
+            self.insight.finishAll()
         traceList = self.trace
         if (
             len(traceList) >= 2

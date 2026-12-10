@@ -32,13 +32,19 @@ class SourceMap:
         self.statementByLine: dict[int, ast.stmt] = {}
         self.parentByNode: dict[ast.AST, ast.AST] = {}
         self.loopsByLine: dict[int, list[ast.stmt]] = {}
+        # Every statement that covers a line, outermost first.
+        self.coveringByLine: dict[int, list[ast.stmt]] = {}
 
         # ast.walk goes outside in, so "if x: y = 1" maps its line to the if.
         for eachNode in ast.walk(self.tree):
             for eachChild in ast.iter_child_nodes(eachNode):
                 self.parentByNode[eachChild] = eachNode
-            if isinstance(eachNode, ast.stmt) and eachNode.lineno not in self.statementByLine:
+            if not isinstance(eachNode, ast.stmt):
+                continue
+            if eachNode.lineno not in self.statementByLine:
                 self.statementByLine[eachNode.lineno] = eachNode
+            for eachLine in range(startOf(eachNode)[0], eachNode.end_lineno + 1):
+                self.coveringByLine.setdefault(eachLine, []).append(eachNode)
 
     def lineText(self, lineNo: int) -> str:
         """
@@ -86,6 +92,27 @@ class SourceMap:
             return None
         return (self.charColumn(lineNo, node.col_offset), self.charColumn(lineNo, node.end_col_offset))
 
+    def statementAt(self, lineNo: int, column: int) -> ast.stmt | None:
+        """
+        The innermost statement that covers a position, such as the one a bytecode
+        instruction belongs to. A def or class covers its decorators too.
+
+        Parameters:
+            Mandatory:
+                - lineNo (int): 1-based line.
+                - column (int): Column in UTF-8 bytes, as ast and co_positions() count it.
+        Returns:
+            ast.stmt | None: The statement, or None outside every statement.
+        """
+
+        found = None
+        position = (lineNo, column)
+        # Outermost first, so the last one that covers the position is the innermost.
+        for eachStatement in self.coveringByLine.get(lineNo, []):
+            if startOf(eachStatement) <= position <= (eachStatement.end_lineno, eachStatement.end_col_offset):
+                found = eachStatement
+        return found
+
     def sourceOf(self, node: ast.AST) -> str:
         """
         A node's source text, as written.
@@ -125,6 +152,23 @@ class SourceMap:
         loops.reverse()
         self.loopsByLine[lineNo] = loops
         return loops
+
+
+def startOf(statement: ast.stmt) -> tuple[int, int]:
+    """
+    Where a statement starts: at its first decorator, when it has any.
+
+    Parameters:
+        Mandatory:
+            - statement (ast.stmt): Any statement.
+    Returns:
+        tuple[int, int]: (line, column in UTF-8 bytes).
+    """
+
+    decorators = getattr(statement, "decorator_list", None)
+    if decorators:
+        return (decorators[0].lineno, 0)
+    return (statement.lineno, statement.col_offset)
 
 
 def isInList(node: ast.AST, nodes: list[ast.AST]) -> bool:
