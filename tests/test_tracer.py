@@ -71,6 +71,33 @@ class TracerTests(unittest.TestCase):
                     foundZombie = True
         self.assertTrue(foundZombie)
 
+    def testWaitingCallsSayWhereTheyStopped(self) -> None:
+        """Each call carries the line it is on, generators are marked, and Global has its own line."""
+
+        code = (
+            "def count_up(limit):\n"
+            "    yield limit\n"
+            "def outer():\n"
+            "    return sum(count_up(2))\n"
+            "total = outer()\n"
+        )
+        result = tracer.traceScript(code)
+        yieldStep = None
+        for eachStep in result["trace"]:
+            if eachStep["event"] == "step_line" and eachStep["line"] == 2:
+                yieldStep = eachStep
+                break
+        self.assertIsNotNone(yieldStep)
+
+        frames = {}
+        for eachFrame in yieldStep["stack_to_render"]:
+            frames[eachFrame["func_name"]] = eachFrame
+        self.assertEqual(frames["outer"]["line"], 4)
+        self.assertNotIn("is_generator", frames["outer"])
+        self.assertEqual(frames["count_up"]["line"], 2)
+        self.assertTrue(frames["count_up"]["is_generator"])
+        self.assertEqual(yieldStep["module_line"], 5)
+
     def testInteractiveInputPauseAndResume(self) -> None:
         """Verify input() pauses with raw_input when empty and resumes when supplied."""
 

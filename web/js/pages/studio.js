@@ -479,14 +479,15 @@ export async function studioPage(mainElement, routeState = {}, studioActionsHost
   const inputQueueHost = h("div", { class: "viz-input-host" });
   const lineCardHost = h("section", { class: "viz-pane viz-pane-card", "aria-label": "Current line" });
   const memoryPane = h("section", { class: "viz-pane viz-pane-memory", "aria-label": "Variables" });
-  const memoryView = createMemoryView(memoryPane);
+  const jumpToLine = (line) => {
+    if (PHONE_LAYOUT.matches) {
+      selectMobileTab("code");
+    }
+    editor.jumpToLine(line);
+  };
+  const memoryView = createMemoryView(memoryPane, { jumpToLine });
   const lineCard = createLineCard(lineCardHost, {
-    jumpToLine: (line) => {
-      if (PHONE_LAYOUT.matches) {
-        selectMobileTab("code");
-      }
-      editor.jumpToLine(line);
-    },
+    jumpToLine,
     showReads: memoryView.markReads,
     clearReads: memoryView.clearReads,
   });

@@ -1,8 +1,9 @@
 // The Variables view under the line card: what Python remembers at this step. Each function
-// call is a small table of its variables, the running call first and Global last. Lists are
-// numbered boxes like the loop strip on the card; dicts and objects are tables of their own.
-// A value the line reads lights up as the card works it out, and one the line before changed
-// is tinted and says what it was.
+// call is a small table of its variables, the running call first and Global last; a call that
+// is waiting says where it stopped and what for, and a finished one a closure keeps says why
+// it is still there. Lists are numbered boxes like the loop strip on the card; dicts and
+// objects are tables of their own. A value the line reads is marked as the card works it out,
+// and one the line before changed is tinted yellow and says what it changed from.
 
 import { h } from "../dom.js";
 import { highlightPython } from "../lexer.js";
@@ -60,6 +61,9 @@ const ITEM_LAYOUTS = new Map([
 ]);
 // What an empty container looks like in Python.
 const EMPTY_TEXTS = new Map([["LIST", "[]"], ["TUPLE", "()"], ["SET", "set()"], ["DICT", "{}"]]);
+// What the note on an item that was not there before calls it, by how its container labels
+// items, so the words teach the name of the thing: a dict's key, an object's attribute.
+const NEW_ITEM_WORDS = new Map([["index", "new item"], ["key", "new key"], ["attr", "new attribute"]]);
 
 /**
  * Create the Variables view in a pane: a head that says what the colours mean, and the frames.
@@ -67,6 +71,8 @@ const EMPTY_TEXTS = new Map([["LIST", "[]"], ["TUPLE", "()"], ["SET", "set()"], 
  * Parameters:
  *     Mandatory:
  *         - pane (HTMLElement): The pane to fill.
+ *         - callbacks (object): { jumpToLine(line) } moves the editor to a line, for the line a
+ *           waiting call stopped at.
  * Returns:
  *     { render(step, prevStep), showEmpty(emptyState), markReads(parts, isLive), clearReads() }:
  *     render draws a step and tints what changed since prevStep (null for none); showEmpty
@@ -74,7 +80,7 @@ const EMPTY_TEXTS = new Map([["LIST", "[]"], ["TUPLE", "()"], ["SET", "set()"], 
  *     the line read, and isLive also ripples them, as the card works them out; clearReads puts
  *     every light out.
  */
-export function createMemoryView(pane) {
+export function createMemoryView(pane, callbacks) {
   const legend = h("span", { class: "mem-legend" },
     h("span", { class: "mem-legend-item is-read" }, "used by this line"),
     h("span", { class: "mem-legend-item is-changed" }, "just changed"));
@@ -95,7 +101,7 @@ export function createMemoryView(pane) {
    */
   function render(step, prevStep) {
     clearReads();
-    const drawing = drawStep(step, prevStep);
+    const drawing = drawStep(step, prevStep, callbacks.jumpToLine);
     places = drawing.places;
     legend.hidden = false;
     body.classList.remove("is-empty");
@@ -162,14 +168,16 @@ export function createMemoryView(pane) {
  *     Mandatory:
  *         - step (object): The trace step.
  *         - prevStep (object | null): The step before it; null when there is none.
+ *         - jumpToLine (function): Moves the editor to a line.
  * Returns:
  *     { element: HTMLElement, places: object }: The frames, and where each variable and item
  *     is drawn (see findReads).
  */
-function drawStep(step, prevStep) {
+function drawStep(step, prevStep, jumpToLine) {
   const frames = listFrames(step);
   const drawing = {
     heap: step.heap || {},
+    jumpToLine,
     // The step before, for what changed; null when there is none.
     prevHeap: null,
     prevFrames: null,
@@ -208,23 +216,29 @@ function drawStep(step, prevStep) {
  *     Mandatory:
  *         - step (object): The trace step.
  * Returns:
- *     object[]: { key, title, status, isRunning, names, values } for each frame.
+ *     object[]: { key, id, title, status, isRunning, isGenerator, line, waitsFor, names, values }
+ *     for each frame. status is "running", "waiting" or "finished", or "" for Global while
+ *     nothing else runs; waitsFor is the frame a waiting one waits for, the one drawn above it.
  */
 function listFrames(step) {
   const calls = [];
-  const closures = [];
+  const finished = [];
   for (const eachFrame of (step.stack_to_render || []).toReversed()) {
     const frame = {
       key: `f${eachFrame.frame_id}`,
+      id: eachFrame.frame_id,
       title: eachFrame.func_name,
       status: "",
       isRunning: Boolean(eachFrame.is_highlighted),
+      isGenerator: Boolean(eachFrame.is_generator),
+      line: eachFrame.line,
+      waitsFor: null,
       names: eachFrame.ordered_varnames || [],
       values: eachFrame.encoded_locals || {},
     };
     if (eachFrame.is_zombie) {
-      frame.status = "closure";
-      closures.push(frame);
+      frame.status = "finished";
+      finished.push(frame);
     } else {
       calls.push(frame);
     }
@@ -232,27 +246,36 @@ function listFrames(step) {
 
   const global = {
     key: "global",
+    id: null,
     title: "Global",
     status: "",
     isRunning: calls.length === 0,
+    isGenerator: false,
+    line: step.module_line,
+    waitsFor: null,
     names: step.ordered_globals || [],
     values: step.globals || {},
   };
+  // Each call waits for the one it called, the next one in; Global waits for the outermost.
   // Only a call in progress needs the words; at the top level, Global plainly is what runs.
-  if (calls.length > 0) {
-    for (const eachFrame of calls) {
+  let inner = null;
+  for (const eachFrame of calls) {
+    eachFrame.status = "running";
+    if (!eachFrame.isRunning) {
       eachFrame.status = "waiting";
-      if (eachFrame.isRunning) {
-        eachFrame.status = "running";
-      }
+      eachFrame.waitsFor = inner;
     }
-    global.status = "waiting";
+    inner = eachFrame;
   }
-  return [...calls, ...closures, global];
+  if (inner !== null) {
+    global.status = "waiting";
+    global.waitsFor = inner;
+  }
+  return [...calls, ...finished, global];
 }
 
 /**
- * One frame: its name, then its variables as a table of names and values.
+ * One frame: its name and what it is doing, then its variables as a table of names and values.
  *
  * Parameters:
  *     Mandatory:
@@ -267,17 +290,21 @@ function drawFrame(frame, drawing) {
     title = h("span", {}, frame.title);
   }
   const head = h("h3", { class: "mem-frame-head" }, title);
-  if (frame.status) {
-    head.append(h("span", { class: "mem-frame-status" }, frame.status));
+  const status = drawStatus(frame, drawing.jumpToLine);
+  if (status !== null) {
+    head.append(status);
   }
 
   let frameClass = "mem-frame";
   if (frame.isRunning) {
     frameClass += " is-running";
-  } else if (frame.status === "closure") {
-    frameClass += " is-closure";
+  } else if (frame.status === "finished") {
+    frameClass += " is-finished";
   }
   const section = h("section", { class: frameClass }, head);
+  if (frame.status === "finished") {
+    section.append(h("p", { class: "mem-frame-note" }, ...keptNote(frame, drawing.heap)));
+  }
 
   const names = [...frame.names];
   if (Object.hasOwn(frame.values, "__return__") && !names.includes("__return__")) {
@@ -301,7 +328,104 @@ function drawFrame(frame, drawing) {
 }
 
 /**
- * One variable: its name and its value, tinted with what it was when the line before changed it.
+ * What a call is doing, in plain words: "running now"; for one that waits, the line it stopped
+ * at and what it waits for; "finished" for one a closure keeps.
+ *
+ * Parameters:
+ *     Mandatory:
+ *         - frame (object): From listFrames.
+ *         - jumpToLine (function): Moves the editor to a line, for the line a call stopped at.
+ * Returns:
+ *     HTMLElement | null: The status, or null for Global while nothing else runs.
+ */
+function drawStatus(frame, jumpToLine) {
+  if (frame.status === "running") {
+    return h("span", { class: "mem-frame-status is-running" }, "running now");
+  }
+  if (frame.status === "finished") {
+    return h("span", { class: "mem-frame-status" }, "finished");
+  }
+  if (frame.status !== "waiting") {
+    return null;
+  }
+
+  const status = h("span", { class: "mem-frame-status" }, "paused");
+  if (frame.line) {
+    status.append(" at ", h("button", {
+      type: "button",
+      class: "lc-line-link",
+      title: `Show line ${frame.line} in the editor`,
+      onclick: () => jumpToLine(frame.line),
+    }, `line ${frame.line}`));
+  }
+  const inner = frame.waitsFor;
+  if (inner === null) {
+    return status;
+  }
+
+  // The same name twice is a call to itself: "the fact call above" says which one it waits for.
+  if (inner.title === frame.title) {
+    status.append(" until the ", h("code", {}, inner.title), " call above ");
+  } else {
+    status.append(" until ", h("code", {}, inner.title), " ");
+  }
+  // A generator hands a value back at each yield without finishing.
+  let ending = "finishes";
+  if (inner.isGenerator) {
+    ending = "yields a value";
+  }
+  status.append(ending);
+  return status;
+}
+
+/**
+ * Why a finished call is still shown: a function made inside it can still use its variables.
+ *
+ * Parameters:
+ *     Mandatory:
+ *         - frame (object): A finished frame from listFrames.
+ *         - heap (object): The step's heap; each function there names the call it was made in.
+ * Returns:
+ *     (string | HTMLElement)[]: The note's pieces: "q was made inside p, so it can still use
+ *     these variables."
+ */
+function keptNote(frame, heap) {
+  const makers = [];
+  for (const eachRecord of Object.values(heap)) {
+    if (eachRecord[0] !== "FUNCTION" || eachRecord[2] !== frame.id) {
+      continue;
+    }
+    // The record names the function with its parameters, "q(a, b)"; the note needs only "q".
+    const name = eachRecord[1].split("(")[0];
+    if (!makers.includes(name)) {
+      makers.push(name);
+    }
+  }
+
+  const caller = h("code", {}, frame.title);
+  if (makers.length === 0) {
+    return ["A function made inside ", caller, " can still use these variables."];
+  }
+  const pieces = [];
+  for (const [index, eachName] of makers.entries()) {
+    if (index > 0 && index === makers.length - 1) {
+      pieces.push(" and ");
+    } else if (index > 0) {
+      pieces.push(", ");
+    }
+    pieces.push(h("code", {}, eachName));
+  }
+  if (makers.length === 1) {
+    pieces.push(" was made inside ", caller, ", so it can still use these variables.");
+  } else {
+    pieces.push(" were made inside ", caller, ", so they can still use these variables.");
+  }
+  return pieces;
+}
+
+/**
+ * One variable: its name and its value, tinted with what it changed from when the line before
+ * changed it.
  *
  * Parameters:
  *     Mandatory:
@@ -315,8 +439,19 @@ function drawFrame(frame, drawing) {
 function drawVariable(name, frame, prevFrame, drawing) {
   const encoded = frame.values[name];
   let label = h("code", { class: "mem-key" }, name);
+  // A call that just started has nothing but new variables: the tint says so without a note on
+  // every row. The value a call gives back is named by its label, so it gets none either.
+  let newWords = "new variable";
+  if (prevFrame === undefined) {
+    newWords = "";
+  }
   if (name === "__return__") {
-    label = h("span", { class: "mem-key is-return" }, "Return value");
+    let returnWord = "returns";
+    if (frame.status === "finished") {
+      returnWord = "returned";
+    }
+    label = h("span", { class: "mem-key is-return" }, returnWord);
+    newWords = "";
   }
   const value = drawValue(encoded, drawing, { frame, path: name, depth: 0 });
   const valueBox = h("div", { class: "mem-value" }, value.element);
@@ -327,7 +462,7 @@ function drawVariable(name, frame, prevFrame, drawing) {
     if (prevFrame !== undefined && Object.hasOwn(prevFrame.values, name)) {
       change = compareValues(prevFrame.values[name], encoded, drawing.prevHeap);
     }
-    showChange(value.element, valueBox, change);
+    showChange(value.element, valueBox, change, newWords);
   }
 
   drawing.places.variables.set(`${frame.key}:${name}`, { entry, value: value.element, heapId: value.heapId });
@@ -533,7 +668,7 @@ function drawTable(record, items, heapId, drawing, place, object) {
 
     const value = drawValue(eachItem.encoded, drawing, { frame: place.frame, path, depth: place.depth + 1 });
     const valueBox = h("div", { class: "mem-value" }, value.element);
-    showChange(value.element, valueBox, itemChange(drawing, heapId, eachItem));
+    showChange(value.element, valueBox, itemChange(drawing, heapId, eachItem), NEW_ITEM_WORDS.get(layout.label));
     const entry = h("div", { class: "mem-entry" }, label, valueBox);
     object.items.set(eachItem.key, [value.element, entry]);
     table.append(entry);
@@ -560,7 +695,9 @@ function drawAlias(kind, drawn, place) {
   if (drawn.frame.key !== place.frame.key) {
     target += ` in ${drawn.frame.title}`;
   }
-  return h("span", { class: "mem-alias" }, `same ${SHARED_KINDS.get(kind)} as `, h("code", {}, target));
+  const kindName = SHARED_KINDS.get(kind);
+  return h("span", { class: "mem-alias", title: `The same ${kindName} as ${target}, not a copy.` },
+    `same ${kindName} as `, h("code", {}, target));
 }
 
 /**
@@ -577,24 +714,28 @@ function drawChip(text) {
 }
 
 /**
- * Tint a value the line before changed and say what it was, or that it is new.
+ * Light up a value the line before changed and say what it changed from, or that it is new.
  *
  * Parameters:
  *     Mandatory:
  *         - element (HTMLElement): The value's drawing.
  *         - valueBox (HTMLElement): Where the note goes, after the value.
  *         - change (object | null): From compareValues or itemChange; null when unchanged.
+ *         - newWords (string): The note for a value that was not there, e.g. "new key"; empty
+ *           for none.
  */
-function showChange(element, valueBox, change) {
+function showChange(element, valueBox, change, newWords) {
   if (change === null) {
     return;
   }
   element.classList.add("is-changed");
   if (change.isNew) {
-    valueBox.append(h("span", { class: "mem-change" }, "new"));
+    if (newWords) {
+      valueBox.append(h("span", { class: "mem-change" }, newWords));
+    }
     return;
   }
-  valueBox.append(h("span", { class: "mem-change" }, "was ",
+  valueBox.append(h("span", { class: "mem-change" }, "changed from ",
     h("code", { html: highlightPython(change.before) })));
 }
 
@@ -916,13 +1057,13 @@ function pythonString(text) {
  *     Mandatory:
  *         - change (object): { isNew } or { before }.
  * Returns:
- *     string: "new" or "was 34".
+ *     string: "new item" or "changed from 34".
  */
 function changeText(change) {
   if (change.isNew) {
-    return "new";
+    return "new item";
   }
-  return `was ${change.before}`;
+  return `changed from ${change.before}`;
 }
 
 /**

@@ -1,5 +1,5 @@
 // What happens around the line, in plain view: under a for line, the items it walks through
-// with the current one boxed and named; under an if or while, which way it went.
+// with the current one lit and named; under an if or while, which way it went.
 
 import { h } from "../dom.js";
 import { highlightPython } from "../lexer.js";
@@ -42,8 +42,8 @@ export function buildLoopView(loop) {
 }
 
 /**
- * The items as cells with their positions; the current one is boxed with the loop
- * variable's name under it.
+ * The items as cells with their positions; the current one is lit with the loop variable's
+ * name under it, and the ones the loop has already used are dimmed.
  *
  * Parameters:
  *     Mandatory:
@@ -69,6 +69,8 @@ function buildStrip(loop) {
       cell.classList.add("is-current");
       cell.setAttribute("aria-current", "true");
       cell.append(h("span", { class: "lc-cell-name" }, loop.name));
+    } else if (!loop.done && index < currentIndex) {
+      cell.classList.add("is-past");
     }
     cells.append(cell);
   }

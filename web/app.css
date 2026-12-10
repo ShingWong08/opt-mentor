@@ -74,6 +74,20 @@
   --mark-ink: #f0efe9;
   --mark-accent: #9fc7b8;
 
+  /* Values are drawn like the Steps / Output / Tests tabs: a plain value is the tabs' track, a
+     value the step is about is the selected tab's pill, and what the line before changed is the
+     same flat box tinted yellow. Flat fills and a 1px edge, no glow or shadow. The edge is an
+     inset shadow, so a value inside a line of code takes no extra room. */
+  --well: light-dark(var(--surface-2), var(--track));
+  --well-rim: var(--line);
+  --well-shadow: inset 0 0 0 1px var(--well-rim);
+  --lit-bg: light-dark(#ffffff, var(--surface-3));
+  --lit-rim: var(--line);
+  --lit-shadow: inset 0 0 0 1px var(--lit-rim);
+  --warm-bg: light-dark(color-mix(in oklab, var(--yellow) 32%, white), color-mix(in oklab, var(--yellow) 18%, transparent));
+  --warm-rim: color-mix(in oklab, var(--yellow-edge) 50%, transparent);
+  --warm-shadow: inset 0 0 0 1px var(--warm-rim);
+
   --dock-bg: light-dark(rgb(240 239 233 / 0.86), rgb(31 39 37 / 0.86));
   --toast-bg: light-dark(#161c1a, #2e3935);
   --scrim: light-dark(rgb(22 28 26 / 0.4), rgb(8 11 10 / 0.6));
@@ -1372,8 +1386,9 @@ html.is-split-resizing * {
 .lc-title { color: var(--ink-3); font: 500 0.75rem/1.3 var(--font-ui); }
 .lc-card.is-error .lc-title { color: var(--bad); }
 .lc-replay { color: var(--ink-3); }
+/* The padding leaves a value's edge room; the margin keeps the code where it was. */
 .lc-rows {
-  margin: 0; padding: 2px 0; list-style: none; overflow-x: auto; overflow-y: hidden;
+  margin: -2px -6px; padding: 4px 6px; list-style: none; overflow-x: auto; overflow-y: hidden;
   font-family: var(--font-code); font-size: 0.9375rem; line-height: 1.8;
   white-space: pre; font-variant-ligatures: none; color: var(--ink);
 }
@@ -1385,10 +1400,11 @@ html.is-split-resizing * {
 .lc-slot { position: relative; display: inline-block; }
 .lc-src, .lc-val { display: inline-block; white-space: pre; }
 .lc-val {
-  padding: 0 4px; border-radius: 5px; line-height: 1.5;
-  background-color: var(--surface-2); box-shadow: inset 0 0 0 1px var(--line-strong);
+  padding: 0 5px; border-radius: 6px; line-height: 1.5;
+  background-color: var(--well); box-shadow: var(--well-shadow);
 }
-.lc-val.is-new { background-color: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); }
+/* What this row works out is drawn as the selected tab. */
+.lc-val.is-new { background: var(--lit-bg); box-shadow: var(--lit-shadow); }
 /* A slot shows its code until its row folds it, then only its value. */
 .lc-slot:not(.is-folded) > .lc-val,
 .lc-slot.is-folded > .lc-src { position: absolute; left: 0; top: 0; visibility: hidden; pointer-events: none; }
@@ -1414,11 +1430,15 @@ html.is-split-resizing * {
 .lc-caption { margin: 6px 0 0; color: var(--ink-2); font: 400 0.8125rem/1.5 var(--font-ui); }
 .lc-loop { margin-top: 8px; }
 .lc-loop .lc-caption { margin-top: 2px; }
-.lc-strip { display: flex; padding: 2px 2px 24px; overflow: auto hidden; }
-.lc-strip.is-done { padding-bottom: 4px; }
+/* The strip's margin keeps the cells where the text above starts; the bottom padding holds the
+   loop variable's name. */
+.lc-strip { display: flex; margin: -4px -6px 0; padding: 6px 8px 26px; overflow: auto hidden; }
+.lc-strip.is-done { padding-bottom: 6px; }
+/* A list is one track split into cells, like the tabs, so it reads as one thing that holds the
+   items. */
 .lc-cells {
   display: flex; flex: none; margin: 0; padding: 0; list-style: none;
-  border-radius: var(--r-sm); box-shadow: inset 0 0 0 1px var(--line);
+  border-radius: var(--r-sm); background-color: var(--well); box-shadow: var(--well-shadow);
 }
 .lc-cell {
   position: relative; display: flex; flex-direction: column; align-items: center; min-width: 38px;
@@ -1428,14 +1448,17 @@ html.is-split-resizing * {
 .lc-cell:first-child { border-left: 0; }
 .lc-cell-idx { color: var(--ink-3); font-size: 0.6875rem; }
 .lc-cell.is-gap { justify-content: flex-end; min-width: 28px; color: var(--ink-3); }
+/* The item the loop is on is the selected tab inside the track; the ones it has used go dim. */
 .lc-cell.is-current {
-  z-index: 1; border-radius: 6px; border-left-color: transparent;
-  background: var(--accent-soft); box-shadow: 0 0 0 1.5px var(--accent);
+  z-index: 1; border-radius: 7px; border-left-color: transparent;
+  background: var(--lit-bg); box-shadow: var(--lit-shadow);
 }
+.lc-cell.is-current .lc-cell-idx { color: var(--ink-2); }
 .lc-cell.is-current + .lc-cell { border-left-color: transparent; }
+.lc-cell.is-past > * { opacity: 0.4; }
 .lc-cell-name {
   position: absolute; top: calc(100% + 4px); left: 50%; transform: translateX(-50%);
-  color: var(--accent); font-size: 0.75rem; white-space: nowrap;
+  color: var(--accent); font-size: 0.75rem; font-weight: 500; white-space: nowrap;
 }
 .lc-strip.is-done .lc-cells { opacity: 0.5; }
 
@@ -1566,38 +1589,40 @@ html.is-split-resizing * {
 .viz-empty-keys li { display: inline-flex; align-items: center; gap: 8px; }
 
 /* The Variables pane: what Python remembers at this step. Each call is a table of its names and
-   values, the running call first. Values sit in the same wells as the line card's, and lists in
-   the same numbered boxes as its loop strip, so a value on the card is easy to find here. Two
-   marks, each a shape as well as a colour: what the line reads gets the accent ring the card
-   gives its values, as the card works it out; what the line before changed gets a yellow
-   underline, and its note says what it was. */
+   values, the running call first. Values sit in the same glass wells as the line card's, and
+   lists in the same numbered wells as its loop strip, so a value on the card is easy to find
+   here. What the line reads is drawn as the selected tab as the card works it out; what the
+   line before changed is tinted yellow, and its note says what it changed from. */
 .mem-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 14px; }
 .mem-legend { display: inline-flex; flex-wrap: wrap; gap: 2px 14px; font-weight: 400; }
 .mem-legend-item { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .mem-legend-item::before { content: ""; flex: none; width: 14px; height: 10px; border-radius: 3px; }
-.mem-legend-item.is-read::before { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); }
-.mem-legend-item.is-changed::before {
-  background: var(--yellow-soft); box-shadow: inset 0 0 0 1px var(--yellow-edge), inset 0 -2px 0 var(--yellow-edge);
-}
+.mem-legend-item.is-read::before { background: var(--lit-bg); box-shadow: var(--lit-shadow); }
+.mem-legend-item.is-changed::before { background: var(--warm-bg); box-shadow: var(--warm-shadow); }
 
 .mem-view { padding: 12px; }
 .mem-view.is-empty { display: grid; place-items: center; padding: clamp(24px, 6vh, 60px) clamp(16px, 4vw, 40px); }
 .mem-frames { display: flex; flex-direction: column; gap: 12px; }
-/* A call is a box: the running one ringed in the accent, a finished call that a closure keeps
-   dashed. Its rows are clipped to its corners. */
+/* A call is a box. The running one has an accent edge; a finished call that a closure keeps is
+   dashed, as something that is no longer running. Its rows are clipped to its corners. */
 .mem-frame { border: 1px solid var(--line); border-radius: var(--r-md); overflow: clip; }
 .mem-frame.is-running { border-color: var(--accent-line); }
-.mem-frame.is-closure { border-style: dashed; }
+.mem-frame.is-finished { border-style: dashed; border-color: var(--line-strong); }
 .mem-frame-head {
-  display: flex; align-items: center; gap: 8px; margin: 0; padding: 7px 12px;
-  color: var(--ink-2); font: 500 0.8125rem/1.3 var(--font-ui); letter-spacing: 0;
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; margin: 0; padding: 8px 12px 7px;
+  color: var(--ink-2); font: 500 0.8125rem/1.4 var(--font-ui); letter-spacing: 0;
 }
-.mem-frame-head code { color: var(--ink); font: 600 0.8125rem/1.3 var(--font-code); }
-.mem-frame-status {
-  padding: 1px 8px; border-radius: 999px; background: var(--track);
-  color: var(--ink-3); font-size: 0.6875rem; font-weight: 500;
+.mem-frame-head > code { color: var(--ink); font: 600 0.8125rem/1.4 var(--font-code); }
+/* What the call is doing, in words: running now, paused at a line until another call
+   finishes, or finished. */
+.mem-frame-status { color: var(--ink-3); font: 400 0.75rem/1.4 var(--font-ui); }
+.mem-frame-status code, .mem-frame-note code { color: var(--ink-2); font-family: var(--font-code); }
+.mem-frame-status.is-running { display: inline-flex; align-items: center; gap: 6px; color: var(--accent); font-weight: 500; }
+.mem-frame-status.is-running::before {
+  content: ""; width: 6px; height: 6px; border-radius: 50%;
+  background: currentColor;
 }
-.mem-frame.is-running .mem-frame-status { background: var(--accent-soft); color: var(--accent); }
+.mem-frame-note { margin: -3px 0 0; padding: 0 12px 8px; color: var(--ink-3); font: 400 0.75rem/1.45 var(--font-ui); }
 .mem-none { margin: 0; padding: 6px 12px 8px; color: var(--ink-3); font-size: 0.8125rem; }
 
 /* Names on the left, values on the right. Each row is a subgrid, so it can be tinted whole. */
@@ -1620,8 +1645,7 @@ html.is-split-resizing * {
    only as wide as it needs to be, so its keys take their full width and the values give way. */
 .mem-table.is-boxed {
   grid-template-columns: auto minmax(0, 1fr); column-gap: 10px;
-  border: 1px solid var(--line-strong); border-radius: var(--r-sm);
-  background: var(--surface-2); overflow: clip;
+  border-radius: var(--r-sm); background-color: var(--well); box-shadow: var(--well-shadow); overflow: clip;
 }
 .mem-table.is-boxed > .mem-entry { min-height: 30px; padding: 3px 10px; }
 .mem-table.is-boxed > .mem-entry:first-child { border-top: 0; }
@@ -1629,56 +1653,49 @@ html.is-split-resizing * {
 .mem-table-title { grid-column: 1 / -1; padding: 5px 10px 4px; color: var(--ink-3); font: 500 0.75rem/1.3 var(--font-ui); }
 .mem-table-title code { color: var(--ink-2); font-weight: 600; }
 
-/* A list of plain values: the loop strip's boxes. The padding leaves room for a ring. */
+/* A list of plain values: the loop strip's numbered track. */
 .mem-strip {
   display: flex; align-items: center; gap: 8px;
-  max-width: calc(100% + 8px); margin: -4px; padding: 4px; overflow-x: auto;
+  max-width: calc(100% + 12px); margin: -6px; padding: 6px; overflow-x: auto;
 }
 .mem-strip .lc-cell { min-width: 34px; padding: 3px 8px 4px; }
 .mem-type { flex: none; color: var(--ink-3); font: 400 0.75rem/1.3 var(--font-ui); }
 
+/* A note is plain words, so its text starts where a box's edge does; it only shows its own
+   padding when it is marked. */
 .mem-alias, .mem-note {
-  display: inline-block; padding: 1px 8px; border-radius: 6px;
+  display: inline-block; padding: 1px 6px; border-radius: 6px;
   color: var(--ink-2); font: 400 0.8125rem/1.5 var(--font-ui);
 }
+.mem-note { margin-inline: -6px; }
 .mem-alias { padding: 0 7px; border: 1px dashed var(--line-strong); }
 .mem-alias code, .mem-note code { color: var(--ink); font-family: var(--font-code); }
 .mem-change { color: var(--yellow-ink); font: 500 0.75rem/1.4 var(--font-ui); white-space: nowrap; }
 .mem-change code, .mem-change code * { color: inherit; font-family: var(--font-code); font-weight: 400; }
 
-/* What the line before changed. */
-.mem-view .lc-val.is-changed, .mem-note.is-changed, .mem-strip.is-changed > .lc-cells {
-  background-color: var(--yellow-soft); box-shadow: inset 0 0 0 1px var(--yellow-edge), inset 0 -2px 0 var(--yellow-edge);
+/* What the line before changed is tinted yellow. */
+.mem-view .lc-val.is-changed, .mem-note.is-changed, .mem-strip.is-changed > .lc-cells,
+.mem-strip .lc-cell.is-changed, .mem-alias.is-changed, .mem-table.is-boxed.is-changed {
+  background: var(--warm-bg); box-shadow: var(--warm-shadow);
 }
-.mem-alias.is-changed, .mem-table.is-boxed.is-changed {
-  border-color: var(--yellow-edge); background-color: var(--yellow-soft); box-shadow: inset 0 -1px 0 var(--yellow-edge);
-}
-.mem-strip .lc-cell:is(.is-changed, .is-read) { z-index: 1; border-left-color: transparent; border-radius: 6px; }
+.mem-alias.is-changed { border-color: transparent; }
+.mem-strip .lc-cell:is(.is-changed, .is-read) { z-index: 1; border-left-color: transparent; border-radius: 7px; }
 .mem-strip .lc-cell:is(.is-changed, .is-read) + .lc-cell { border-left-color: transparent; }
-.mem-strip .lc-cell.is-changed {
-  background: var(--yellow-soft); box-shadow: inset 0 0 0 1px var(--yellow-edge), inset 0 -2px 0 var(--yellow-edge);
-}
 
-/* What the line reads. Set after the change marks: a value the line before changed and this
-   line reads shows the read, and its note still says what it was. */
-.mem-entry.is-read { background-color: color-mix(in srgb, var(--accent) 7%, transparent); }
+/* What the line reads is drawn as the selected tab. Set after the change marks: a value the line
+   before changed and this line reads shows the read, and its note still says what it changed
+   from. */
+.mem-entry.is-read { background-color: color-mix(in oklab, var(--accent) 7%, transparent); }
 .mem-entry.is-read > .mem-key { color: var(--accent); font-weight: 600; }
-.mem-view .lc-val.is-read, .mem-note.is-read, .mem-strip.is-read > .lc-cells {
-  background-color: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent);
+.mem-view .lc-val.is-read, .mem-note.is-read, .mem-strip.is-read > .lc-cells,
+.mem-strip .lc-cell.is-read, .mem-alias.is-read, .mem-table.is-boxed.is-read {
+  background: var(--lit-bg); box-shadow: var(--lit-shadow);
 }
-.mem-alias.is-read, .mem-table.is-boxed.is-read {
-  border-style: solid; border-color: var(--accent); background-color: var(--accent-soft); box-shadow: none;
-}
-.mem-strip .lc-cell.is-read { background: var(--accent-soft); box-shadow: 0 0 0 1.5px var(--accent); }
+.mem-alias.is-read { border-style: solid; border-color: transparent; }
 
-/* As the card shows a value, the box it came from pops (a small one) or glows (a large one). */
-.mem-view :is(.lc-val, .lc-cell).is-rippling { animation: mem-read-pop 480ms var(--ease-out); }
-.mem-view :is(.mem-table, .mem-alias, .mem-note).is-rippling,
-.mem-strip.is-rippling > .lc-cells { animation: mem-read-glow 600ms var(--ease-out); }
-@keyframes mem-read-pop {
-  from { transform: scale(1.12); background-color: color-mix(in srgb, var(--accent) 40%, var(--surface)); }
-}
-@keyframes mem-read-glow { from { background-color: color-mix(in srgb, var(--accent) 26%, var(--surface)); } }
+/* As the card shows a value, a small box it came from gives a short nudge, then settles. */
+.mem-view :is(.lc-val, .lc-cell).is-rippling { animation: mem-read-pop 360ms var(--ease-out); }
+@keyframes mem-read-pop { from { transform: scale(1.08); } }
 
 /* Floating Step Scrubber Dock */
 .step-dock {
@@ -2321,11 +2338,15 @@ body[data-mode="page"] main > * { animation: page-in 280ms var(--ease-out); }
     --line: light-dark(rgb(22 28 26 / 0.42), rgb(227 226 218 / 0.42));
     --line-strong: light-dark(rgb(22 28 26 / 0.68), rgb(227 226 218 / 0.68));
     --dock-bg: var(--surface);
+    /* A value box gets a stronger edge, and a marked one a full-strength ring. */
+    --well-rim: var(--line-strong);
+    --lit-rim: var(--accent);
+    --warm-rim: var(--yellow-edge);
   }
 }
 
 @media (forced-colors: active) {
-  .btn, .lc-cells, .example-card, .library-row, .step-dock, .engine-pill {
+  .btn, .lc-cells, .lc-val, .mem-table.is-boxed, .example-card, .library-row, .step-dock, .engine-pill {
     border: 1px solid CanvasText;
   }
   /* System colours drop the tints, so what the line reads is outlined instead. */

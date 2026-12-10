@@ -881,7 +881,14 @@ class ExecutionTracer(bdb.Bdb):
                 "is_zombie": False,
                 "is_highlighted": index == topIndex,
                 "unique_hash": f"{eachFrame.f_code.co_name}_f{frameId}",
+                # Where a call that is waiting for another one stopped, so the Variables view can
+                # say which line it is paused at.
+                "line": eachFrame.f_lineno,
             }
+            # A generator hands back values one at a time, so a caller waits for a value, not
+            # for it to finish. Only generators are marked: every step repeats every frame.
+            if eachFrame.f_code.co_flags & inspect.CO_GENERATOR:
+                frameSnapshot["is_generator"] = True
             self.idToFrameInfo[frameId] = frameSnapshot
             stackToRender.append(frameSnapshot)
 
@@ -916,6 +923,9 @@ class ExecutionTracer(bdb.Bdb):
             "heap": self.encoder.getHeap(),
             "stdout": self.stdoutBuffer.getvalue(),
         }
+        # The line the main program stopped at while a call runs.
+        if globalFrame.f_code.co_name == "<module>":
+            entry["module_line"] = globalFrame.f_lineno
 
         if exceptionInfo is not None:
             excType, excValue, _ = exceptionInfo
